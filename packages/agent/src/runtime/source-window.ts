@@ -66,6 +66,10 @@ export class SourceWindowCollector{
  }
 }
 export async function streamSourceWindow(file:string,w:SourceWindow){
+ const cap=w.charOffset===undefined?w.maxChars??DEFAULT_READ_CHARS:Math.min(w.charLength,w.maxChars??w.charLength);
+ return streamSource(file,cap,new SourceWindowCollector(w),r=>r.text.length);
+}
+async function streamSource<T>(file:string,cap:number,collector:{push(text:string):void;finish(file:string,sha256:string,sizeBytes:number):T},retained:(r:T)=>number):Promise<T>{
  checkCancelled();
  let fd:Awaited<ReturnType<typeof fs.open>>|undefined,release:(()=>void)|undefined;
  try{
@@ -76,12 +80,11 @@ export async function streamSourceWindow(file:string,w:SourceWindow){
   const signature=identity(before);
   if(identity(await fd.stat())!==signature)throw new AgentError('FILE_CHANGED','File changed before reading. Read again.',true);
   const size=Math.min(CHUNK,Math.max(1,before.size));
-  const cap=w.charOffset===undefined?w.maxChars??DEFAULT_READ_CHARS:Math.min(w.charLength,w.maxChars??w.charLength);
   // Bound raw bytes, worst-case decoded chunk, retained slices and joined
   // page. The admission is separate from long-lived source buffer scopes.
   release=sourceByteAdmission.reserve(size*3+cap*4+4096);
   const buffer=Buffer.allocUnsafe(size),digest=createHash('sha256'),decoder=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true});
-  const collector=new SourceWindowCollector(w);let offset=0;
+  let offset=0;
   reads++;largestBuffer=Math.max(largestBuffer,size);
   const decode=(part?:Uint8Array)=>{
    try{return decoder.decode(part,{stream:part!==undefined});}
@@ -104,7 +107,64 @@ export async function streamSourceWindow(file:string,w:SourceWindow){
    throw new AgentError('FILE_CHANGED','Source path changed during reading. Read again.',true);
   checkCancelled();
   const result=collector.finish(file,digest.digest('hex'),offset);
-  largestRetainedChars=Math.max(largestRetainedChars,result.text.length);
+  largestRetainedChars=Math.max(largestRetainedChars,retained(result));
   return result;
  }finally{try{await fd?.close();}finally{release?.();}}
+}
+
+type LineWindow={startLine:number;endLine:number};
+type RangePart={start?:number;end?:number;seen:number;retained:number;parts:string[]};
+class MultiRangeCollector{
+ private total=0;private lf=0;private rows:RangePart[];
+ private boundaries=new Map<number,{row:RangePart;start:boolean}[]>();
+ constructor(ranges:readonly LineWindow[],private cap:number){
+  this.rows=ranges.map(r=>{
+   if(!Number.isSafeInteger(r.startLine)||!Number.isSafeInteger(r.endLine)||r.startLine<1||r.endLine<r.startLine)
+    throw new AgentError('INVALID_RANGE','endLine must be >= startLine.');
+   const row:RangePart={start:r.startLine===1?0:undefined,seen:0,retained:0,parts:[]};
+   const add=(line:number,start:boolean)=>{const list=this.boundaries.get(line)??[];list.push({row,start});this.boundaries.set(line,list);};
+   if(r.startLine>1)add(r.startLine-1,true);add(r.endLine,false);return row;
+  });
+ }
+ push(text:string){
+  const base=this.total,limit=base+text.length;let i=-1;
+  while((i=text.indexOf('\n',i+1))!==-1){
+   this.lf++;
+   const events=this.boundaries.size?this.boundaries.get(this.lf):undefined;
+   if(events){for(const e of events){if(e.start)e.row.start=base+i+1;else e.row.end=base+i;}this.boundaries.delete(this.lf);}
+  }
+  // Retain the first cap characters in request order, not source order.
+  // Earlier ranges can only grow, so a discarded later suffix is never needed.
+  let budget=this.cap;
+  for(const row of this.rows){
+   const from=row.start===undefined?limit:Math.max(base,row.start);
+   const to=Math.min(limit,row.end??limit),n=Math.max(0,to-from);
+   const previous=row.seen;row.seen+=n;
+   const wanted=Math.min(budget,row.seen);
+   if(row.retained>wanted){
+    let drop=row.retained-wanted;
+    while(drop>0&&row.parts.length){const last=row.parts.at(-1)!;
+     if(last.length<=drop){row.parts.pop();drop-=last.length;}
+     else{row.parts[row.parts.length-1]=Buffer.from(last.slice(0,last.length-drop),'utf16le').toString('utf16le');drop=0;}
+    }
+    row.retained=wanted;
+   }
+   if(wanted>row.retained&&n){
+    const skip=Math.max(0,row.retained-previous);
+    const piece=text.slice(from-base+skip,from-base+skip+wanted-row.retained);
+    // Own the selected UTF-16 units rather than pinning a large decoded chunk.
+    row.parts.push(Buffer.from(piece,'utf16le').toString('utf16le'));row.retained+=piece.length;
+   }
+   budget=Math.max(0,budget-row.seen);
+  }
+  this.total=limit;
+ }
+ finish(file:string,sha256:string,sizeBytes:number){
+  return {path:file,sha256,sizeBytes,totalLines:this.lf+1,totalChars:this.total,
+   ranges:this.rows.map(r=>({text:r.parts.join(''),truncated:r.retained<r.seen}))};
+ }
+}
+export async function streamSourceRanges(file:string,ranges:readonly LineWindow[],cap:number){
+ if(ranges.length>192||!Number.isSafeInteger(cap)||cap<0||cap>128000)throw new AgentError('INVALID_RANGE','Invalid bounded multi-range request.');
+ return streamSource(file,cap,new MultiRangeCollector(ranges,cap),r=>r.ranges.reduce((n,x)=>n+x.text.length,0));
 }

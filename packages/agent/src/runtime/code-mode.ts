@@ -31,6 +31,7 @@ import {
 import {codeModeScheduler,type CodeModeLease} from './code-mode-scheduler.js';
 import {inferProjectAffinity} from './project-affinity.js';
 import {readOnlyCoalescer} from './read-only-coalescer.js';
+import {validatePath} from '../core/tools/filesystem.js';
 import {circuitBreakers} from './circuit-breakers.js';
 import {classifyHeavyCodeModeTask,heavyTaskPolicyStatus} from './heavy-task-policy.js';
 import {systemPressureStatus} from './system-pressure.js';
@@ -603,7 +604,17 @@ export async function executeCodeMode(
       };
       const executeMaybeCoalesced=async()=>{
         if(readOnlyCoalescer.eligible(name,readOnly)){
-          const joined=await readOnlyCoalescer.run(name,lifecycle.args,controller.signal,executeCore);
+          // Only the exact native source reader has an independently verified
+          // scope. Other tools may inspect broader or multiple paths.
+          const original=name==='read_code_file'&&typeof lifecycle.args.path==='string'?lifecycle.args.path:undefined;
+          const scope=original?await validatePath(original).catch(()=>undefined):undefined;
+          if(original&&!scope)return executeCore(controller.signal);
+          const joined=await readOnlyCoalescer.run(name,lifecycle.args,controller.signal,executeCore,'workflow',scope);
+          if(original&&scope){
+            const current=await validatePath(original),same=process.platform==='win32'?current.toLowerCase()===scope.toLowerCase():current===scope;
+            if(!same)throw new AgentError('FILE_CHANGED','Source path changed during shared read. Read again.');
+            controller.signal.throwIfAborted();
+          }
           coalesced=joined.coalesced;
           if(coalesced)await trace.event('read_coalesced',{tool:name,detail:{projectKey}});
           return joined.value;

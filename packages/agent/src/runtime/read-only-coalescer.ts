@@ -3,6 +3,7 @@
  * session-creating, cursor-consuming, job-waiting or status tools are coalesced.
  */
 import {createHash} from 'node:crypto';
+import path from 'node:path';
 import {AgentError} from './errors.js';
 import {getCallContext} from '../context.js';
 
@@ -20,6 +21,7 @@ interface Entry<T>{
   promise:Promise<T>;
   subscribers:number;
   settled:boolean;
+  scope?:string;
 }
 export function taskFingerprint(value:unknown):string|null{
   // Fail closed for non-JSON arguments; no lossy String(object) fallback.
@@ -57,7 +59,25 @@ class ReadOnlyCoalescer {
   private generation=0;
   private activeMutations=0;
   private bypassedForMutation=0;
-  invalidate(){this.generation++;}
+  private scopedMutations=new Map<symbol,readonly string[]>();
+  private activeExecutions=0;private scopedInvalidations=0;
+  invalidate(){this.generation++;this.inflight.clear();}
+  private overlaps(a:string,b:string){
+    const key=(p:string)=>process.platform==='win32'?path.resolve(p).toLowerCase():path.resolve(p);
+    const contains=(x:string,y:string)=>{const r=path.relative(x,y);return !r||(!path.isAbsolute(r)&&r!=='..'&&!r.startsWith('..'+path.sep));};
+    return contains(key(a),key(b))||contains(key(b),key(a));
+  }
+  invalidatePaths(paths:readonly string[]){
+    if(!paths.length||paths.some(p=>!path.isAbsolute(p))){this.invalidate();return;}
+    this.scopedInvalidations++;
+    for(const [key,entry]of this.inflight)if(!entry.scope||paths.some(p=>this.overlaps(p,entry.scope!)))this.inflight.delete(key);
+  }
+  /** Only native atomic source edits with validated exact paths use this. */
+  beginScopedMutation(paths:readonly string[]){
+    if(!paths.length||paths.some(p=>!path.isAbsolute(p))||this.scopedMutations.size>=128){this.beginMutation();let done=false;return ()=>{if(!done){done=true;this.endMutation();}};}
+    const id=Symbol(),scope=[...paths];this.scopedMutations.set(id,scope);this.invalidatePaths(scope);
+    return ()=>{if(this.scopedMutations.delete(id))this.invalidatePaths(scope);};
+  }
   beginMutation(){this.activeMutations++;this.invalidate();}
   endMutation(){this.activeMutations=Math.max(0,this.activeMutations-1);this.invalidate();}
 
@@ -66,27 +86,29 @@ class ReadOnlyCoalescer {
   }
   async run<T>(
     tool:string,args:Record<string,unknown>,callerSignal:AbortSignal|undefined,
-    invoke:(sharedSignal:AbortSignal)=>Promise<T>,namespace='workflow',
+    invoke:(sharedSignal:AbortSignal)=>Promise<T>,namespace='workflow',scope?:string,
   ):Promise<{value:T;coalesced:boolean}>{
     callerSignal?.throwIfAborted();
     const independent=async()=>({value:await invoke(callerSignal??new AbortController().signal),coalesced:false});
-    if(!this.eligible(tool,true)||args.isUrl===true)return independent();
-    if(this.activeMutations){this.bypassedForMutation++;return independent();}
+    if(!this.eligible(tool,true)||args.isUrl===true||[args.path,args.file_path].some(v=>typeof v==='string'&&/^https?:\/\//i.test(v)))return independent();
+    if(scope&&!path.isAbsolute(scope))scope=undefined;
+    if(this.activeMutations||[...this.scopedMutations.values()].some(paths=>!scope||paths.some(p=>this.overlaps(p,scope!)))){this.bypassedForMutation++;return independent();}
     const ctx=getCallContext();
-    const key=taskFingerprint([namespace,this.generation,ctx?.remote??false,ctx?.client??null,tool,args]);
+    const key=taskFingerprint([namespace,scope??null,this.generation,ctx?.remote??false,ctx?.client??null,tool,args]);
     if(!key)return independent();
     let entry=this.inflight.get(key) as Entry<T>|undefined;
     if(entry?.controller.signal.aborted||entry?.settled){this.inflight.delete(key);entry=undefined;}
     let coalesced=true;
     if(!entry){
-      if(this.inflight.size>=MAX_INFLIGHT)
+      if(this.activeExecutions>=MAX_INFLIGHT)
         return {value:await invoke(callerSignal??new AbortController().signal),coalesced:false};
       coalesced=false;
       const controller=new AbortController();
       const created:Entry<T>={
-        key,tool,createdAt:Date.now(),controller,subscribers:0,settled:false,
+        key,tool,scope,createdAt:Date.now(),controller,subscribers:0,settled:false,
         promise:undefined as unknown as Promise<T>,
       };
+      this.activeExecutions++;
       created.promise=Promise.resolve().then(async()=>{
         try{
           const value=await invoke(controller.signal);
@@ -96,14 +118,14 @@ class ReadOnlyCoalescer {
           this.failed++;
           throw error;
         }finally{
-          created.settled=true;
+          created.settled=true;this.activeExecutions--;
           if(this.inflight.get(key)===created)this.inflight.delete(key);
         }
       });
       this.inflight.set(key,created as Entry<unknown>);
       entry=created;
       this.started++;
-      this.maxObserved=Math.max(this.maxObserved,this.inflight.size);
+      this.maxObserved=Math.max(this.maxObserved,this.activeExecutions);
     }else this.joined++;
 
     entry.subscribers++;
@@ -132,7 +154,7 @@ class ReadOnlyCoalescer {
   status(){
     const now=Date.now();
     return {
-      enabled:true,maxInflight:MAX_INFLIGHT,inflight:this.inflight.size,
+      enabled:true,maxInflight:MAX_INFLIGHT,inflight:this.inflight.size,activeExecutions:this.activeExecutions,scopedMutations:this.scopedMutations.size,scopedInvalidations:this.scopedInvalidations,
       safeTools:[...SAFE_TOOLS],started:this.started,joined:this.joined,completed:this.completed,
       failed:this.failed,generation:this.generation,activeMutations:this.activeMutations,bypassedForMutation:this.bypassedForMutation,cancelledSubscribers:this.cancelledSubscribers,
       abortedUnderlying:this.abortedUnderlying,maxObserved:this.maxObserved,

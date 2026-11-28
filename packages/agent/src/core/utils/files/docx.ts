@@ -17,7 +17,8 @@
  */
 
 import fs from 'fs/promises';
-import PizZip from 'pizzip';
+import type PizZip from 'pizzip';
+async function loadZip(){return (await import('pizzip')).default;}
 import { FileHandler, FileResult, FileInfo, ReadOptions, EditResult } from './base.js';
 
 // ════════════════════════════════════════════════════════════════
@@ -71,8 +72,8 @@ interface DocxZipContents {
     xmlParts: Map<string, string>;
 }
 
-function loadDocxZip(buf: Buffer): DocxZipContents {
-    const zip = new PizZip(buf);
+async function loadDocxZip(buf: Buffer): Promise<DocxZipContents> {
+    const Zip=await loadZip();const zip = new Zip(buf);
     const docFile = zip.file('word/document.xml');
     if (!docFile) throw new Error('Invalid DOCX: missing word/document.xml');
 
@@ -442,8 +443,8 @@ function escapeXml(text: string): string {
         .replace(/"/g, '&quot;').replace(/'/g, '&apos;');
 }
 
-function createMinimalDocxZip(documentXml: string): PizZip {
-    const zip = new PizZip();
+async function createMinimalDocxZip(documentXml: string): Promise<PizZip> {
+    const Zip=await loadZip();const zip = new Zip();
 
     zip.file('[Content_Types].xml',
         `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
@@ -517,7 +518,7 @@ export class DocxFileHandler implements FileHandler {
      */
     async read(path: string, options?: ReadOptions): Promise<FileResult> {
         const buf = await fs.readFile(path);
-        const { zip, documentXml } = loadDocxZip(buf);
+        const { zip, documentXml } = await loadDocxZip(buf);
         const pretty = prettyPrintXml(documentXml);
         const allLines = pretty.split('\n');
         const totalLines = allLines.length;
@@ -603,7 +604,7 @@ export class DocxFileHandler implements FileHandler {
             `<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>` +
             `</w:body></w:document>`;
 
-        const zip = createMinimalDocxZip(docXml);
+        const zip = await createMinimalDocxZip(docXml);
         const buf = zip.generate({ type: 'nodebuffer', compression: 'DEFLATE', compressionOptions: { level: 6 } });
         await fs.writeFile(path, buf);
     }
@@ -646,7 +647,7 @@ export class DocxFileHandler implements FileHandler {
 
             // Load and pretty-print
             const buf = await fs.readFile(path);
-            const zip = new PizZip(buf);
+            const Zip=await loadZip();const zip = new Zip(buf);
             const docFile = zip.file('word/document.xml');
             if (!docFile) throw new Error('Invalid DOCX: missing word/document.xml');
 
@@ -734,7 +735,7 @@ export class DocxFileHandler implements FileHandler {
         let metadata: any = { isDocx: true };
         try {
             const buf = await fs.readFile(path);
-            const { documentXml } = loadDocxZip(buf);
+            const { documentXml } = await loadDocxZip(buf);
             const text = extractAllText(documentXml);
             const wordCount = text.split(/\s+/).filter(w => w.length > 0).length;
             const paragraphCount = (documentXml.match(/<w:p[\s>]/g) || []).length;

@@ -88,7 +88,7 @@ export async function parseCode(file:string):Promise<ParsedCode>{
     signal.throwIfAborted();remember(key,parsed,generation);return parsed;
    }finally{release();}
   };
-  const {value,coalesced}=await readOnlyCoalescer.run('read_symbol',{path:f.path,sha256:f.sha256},origin?.signal,work,'verified-parser');
+  const {value,coalesced}=await readOnlyCoalescer.run('read_symbol',{path:f.path,sha256:f.sha256},origin?.signal,work,'verified-parser',f.path);
   if(coalesced)sharedParses++;
   checkCancelled();
   const current=await validatePath(file);

@@ -88,6 +88,13 @@ export async function assertHash(file: string, expected: string): Promise<void> 
 }
 export async function atomicWrite(file: string, data: string | Buffer, expectedHash?: string, allowCancelled = false): Promise<void> {
   if (!allowCancelled) checkCancelled();
+  const scope=getCallContext()?.atomicMutationPaths;
+  const assertScope=async()=>{
+    if(!scope)return;
+    const canonical=await lockKey(file),key=(p:string)=>process.platform==='win32'?path.normalize(p).toLowerCase():path.normalize(p);
+    if(!scope.some(p=>key(p)===canonical))throw new AgentError('PATH_CHANGED','Atomic edit target changed after mutation scope validation. No replacement was made.');
+  };
+  await assertScope();
   const condition = getCallContext()?.writePrecondition;
   if(condition && await lockKey(condition.path)!==await lockKey(file))throw new AgentError('PATH_CHANGED','Atomic write target differs from its verified source path. No replacement was made.');
   if (condition) {
@@ -110,6 +117,7 @@ export async function atomicWrite(file: string, data: string | Buffer, expectedH
     }
     if (!allowCancelled) checkCancelled();
     for (let attempt = 0; ; attempt++) {
+      await assertScope();
       try { await fs.rename(temp, file); break; }
       catch (err) {
         if (attempt >= 4 || !['EPERM','EACCES','EBUSY'].includes((err as NodeJS.ErrnoException).code ?? '')) throw err;

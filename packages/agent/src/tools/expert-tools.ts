@@ -14,6 +14,9 @@ import { codeGraph } from '../runtime/code-graph.js';
 import { discoverChecks, runProjectChecks, codingSession } from '../runtime/harness.js';
 import { AgentError, result, errorCode } from '../runtime/errors.js';
 import { atomicWrite, sha256, withFileLocks,readBounded,decodeCode } from '../runtime/file-safety.js';
+import {buildLineReplacement} from '../runtime/exact-edit.js';
+import {streamSourceRanges} from '../runtime/source-window.js';
+import {sourceByteAdmission} from '../runtime/memory-admission.js';
 import {measureAsync,recordRangeReuse} from '../runtime/agent-performance.js';
 import { projectIndex } from '../runtime/project-index.js';
 import { searchManager } from '../core/search-manager.js';
@@ -57,46 +60,35 @@ async function projectMap(raw: unknown) {
     }
 }
 async function readRanges(raw: unknown) {
-    const a = RangesSchema.parse(raw), files: Record<string, unknown>[] = [];
-    let remaining = a.maxChars;
-    // Cache only within this call. Revalidate every requested path before
-    // reuse, preserving entry order and the original shared output budget.
-    // Retained snapshots are bounded; large files may be read again.
-    const cache=new Map<string,{path:string;sha256:string;lines:string[];estimatedBytes:number}>();
-    const CACHE_BYTES=8*1024*1024;
-    let retained=0;
-    for (const f of a.files) {
-        checkCancelled();
-        const valid=await validatePath(f.path),key=process.platform==='win32'?valid.toLowerCase():valid;
-        let data=cache.get(key);
-        if(data){recordRangeReuse();cache.delete(key);cache.set(key,data);}
-        else{
-            data=await measureAsync('rangeSourceRead',async()=>{
-                const bytes=await readBounded(valid,8*1024*1024),text=decodeCode(bytes),lines=text.split('\n');
-                return {path:valid,sha256:sha256(bytes),lines,estimatedBytes:text.length*2+lines.length*40+256};
-            });
-            if(data.estimatedBytes<=CACHE_BYTES){
-                while(retained+data.estimatedBytes>CACHE_BYTES&&cache.size){
-                    const oldest=cache.keys().next().value!;
-                    retained-=cache.get(oldest)!.estimatedBytes;cache.delete(oldest);
-                }
-                cache.set(key,data);retained+=data.estimatedBytes;
-            }
-        }
-        const lines=data.lines;
-        const ranges = f.ranges.map(r => {
-            if (r.endLine < r.startLine)
-                throw new AgentError('INVALID_RANGE', 'endLine must be >= startLine.');
-            const original = lines.slice(r.startLine - 1, r.endLine).join('\n');
-            const text = original.slice(0, Math.max(0, remaining));
-            remaining -= text.length;
-            return { ...r, text, truncated: text.length < original.length };
-        });
-        files.push({ path: data.path, sha256: data.sha256, totalLines: lines.length, ranges });
-        if (remaining <= 0)
-            break;
-    }
-    return result({ files, truncated: remaining <= 0 || files.length < a.files.length, lineNumbers: 'one-based, inclusive', note: 'Repeated ranges reuse bounded per-call snapshots. Hashes cover full raw files.' });
+ const a=RangesSchema.parse(raw),files:Record<string,unknown>[]=[];
+ // Group canonical paths before streaming, preserving original request order.
+ const groups=new Map<string,{path:string;ranges:{startLine:number;endLine:number}[];page?:Awaited<ReturnType<typeof streamSourceRanges>>}>();
+ const requests:{file:typeof a.files[number];group:ReturnType<typeof groups.get> & {};from:number}[]=[];
+ for(const f of a.files){
+  checkCancelled();const valid=await validatePath(f.path),key=process.platform==='win32'?valid.toLowerCase():valid;
+  let group=groups.get(key);if(!group){group={path:valid,ranges:[]};groups.set(key,group);}
+  requests.push({file:f,group,from:group.ranges.length});group.ranges.push(...f.ranges);
+ }
+ // At most 16 bounded pages, charged for their retained UTF-16 output.
+ const release=sourceByteAdmission.reserve(groups.size*a.maxChars*2+requests.length*1024);
+ try{
+  let remaining=a.maxChars;
+  for(const req of requests){
+   checkCancelled();const canonical=await validatePath(req.file.path);
+   if((process.platform==='win32'?canonical.toLowerCase():canonical)!==(process.platform==='win32'?req.group.path.toLowerCase():req.group.path))
+    throw new AgentError('FILE_CHANGED','Source path changed during range read.');
+   let page=req.group.page;
+   if(page)recordRangeReuse();
+   else page=req.group.page=await measureAsync('rangeSourceRead',()=>streamSourceRanges(req.group.path,req.group.ranges,remaining));
+   const ranges=req.file.ranges.map((r,i)=>{
+    const x=page.ranges[req.from+i],text=x.text.slice(0,Math.max(0,remaining));remaining-=text.length;
+    return {...r,text,truncated:x.truncated||text.length<x.text.length};
+   });
+   files.push({path:page.path,sha256:page.sha256,totalLines:page.totalLines,ranges});
+   if(remaining<=0)break;
+  }
+  return result({files,truncated:remaining<=0||files.length<a.files.length,lineNumbers:'one-based, inclusive',note:'Repeated ranges share one bounded streaming snapshot per file. Hashes cover full raw files.'});
+ }finally{release();}
 }
 async function outline(raw: unknown) { const a = OutlineSchema.parse(raw), p = await parseCode(a.path), matches = p.symbols.filter(s => !a.query || s.qualifiedName.toLowerCase().includes(a.query.toLowerCase())); return result({ path: p.path, sha256: p.sha256, language: p.language, provider: p.provider, syntaxSupported: p.syntaxSupported, symbols: matches.slice(0, a.limit), imports: p.imports, syntax: p.diagnostics, truncated: p.truncated || matches.length > a.limit }); }
 async function findSymbols(raw: unknown) {
@@ -159,36 +151,16 @@ async function editRanges(raw: unknown) {
         const f = await textFile(valid, 8 * 1024 * 1024);
         if (f.sha256 !== a.expected_sha256.toLowerCase())
             throw new AgentError('FILE_CONFLICT', 'File changed. Read it again.');
-        const offsets = [0];
-        for (let i = 0; i < f.text.length; i++)
-            if (f.text[i] === '\n')
-                offsets.push(i + 1);
-        const lineCount = offsets.length - (f.text.endsWith('\n') ? 1 : 0), sorted = [...a.edits].sort((x, y) => x.startLine - y.startLine);
-        let last = 0;
-        for (const e of sorted) {
-            if (e.endLine < e.startLine || e.startLine <= last || e.endLine > lineCount)
-                throw new AgentError('INVALID_RANGE', 'Line edits must be non-overlapping, inclusive, existing one-based lines.');
-            last = e.endLine;
-        }
-        let next = f.text;
-        const eol = f.text.includes('\r\n') ? '\r\n' : '\n';
-        for (const e of sorted.reverse()) {
-            const start = offsets[e.startLine - 1], end = offsets[e.endLine] ?? f.text.length;
-            let replacement = e.text.replace(/\r?\n/g, eol);
-            if (f.text.slice(start, end).endsWith('\n') && replacement && !replacement.endsWith('\n'))
-                replacement += eol;
-            next = next.slice(0, start) + replacement + next.slice(end);
-        }
-        if (f.text.startsWith('\ufeff') && !next.startsWith('\ufeff'))
-            next = '\ufeff' + next;
-        if (Buffer.byteLength(next) > 8 * 1024 * 1024)
-            throw new AgentError('FILE_TOO_LARGE', 'Result exceeds 8 MiB.');
-        if (!a.dryRun) {
-            await atomicWrite(valid, next, f.sha256);
-            projectIndex.invalidate(valid);
-            codeGraph.invalidate(valid);
-        }
-        return result({ path: valid, dryRun: a.dryRun, edits: sorted.length, beforeSha256: f.sha256, afterSha256: sha256(next), lineEndings: eol === '\r\n' ? 'CRLF' : 'LF' });
+        const built=buildLineReplacement(f.text,a.edits);
+        try{
+            if (!a.dryRun) {
+                await atomicWrite(valid,built.text,f.sha256);
+                projectIndex.invalidate(valid);
+                codeGraph.invalidate(valid);
+            }
+            return result({path:valid,dryRun:a.dryRun,edits:built.edits,beforeSha256:f.sha256,afterSha256:sha256(built.text),lineEndings:built.eol==='\r\n'?'CRLF':'LF'});
+        }finally{built.release();}
+
     });
 }
 async function references(raw: unknown) {
@@ -207,20 +179,17 @@ async function references(raw: unknown) {
     }
     const escaped = a.symbol.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const pattern = `(?:^|[^A-Za-z0-9_$])${escaped}(?:$|[^A-Za-z0-9_$])`;
-    const started = await searchManager.startSearch({ rootPath: root, pattern, searchType: 'content', filePattern: a.filePattern, maxResults: a.maxResults, contextLines: 0, ignoreCase: false, timeout: 15000 });
+    const started = await searchManager.startSearch({ rootPath: root, pattern, searchType: 'content', filePattern: a.filePattern, maxResults: a.maxResults, contextLines: 0, ignoreCase: false, timeout: 15000, skipInitialWait:true });
     try {
         const deadline = Date.now() + 15000;
-        while (!searchManager.readSearchResults(started.sessionId, 0, 0).isComplete && Date.now() < deadline) {
-            checkCancelled();
-            await new Promise(r => setTimeout(r, 20));
-        }
+        await searchManager.waitForCompletion(started.sessionId,Math.max(0,deadline-Date.now()));
         const found = searchManager.readSearchResults(started.sessionId, 0, a.maxResults);
         if (found.isError)
             throw new AgentError('SEARCH_FAILED', found.error ?? 'Reference search failed.');
         return result({ root, symbol: a.symbol, matches: found.results, limited: !!found.stopReason || found.wasIncomplete || !found.isComplete, semantics: 'Lexical identifier candidates, not language-server references. Includes declarations/comments/strings; review before refactoring.' });
     }
     finally {
-        searchManager.terminateSearch(started.sessionId);
+        searchManager.releaseSearch(started.sessionId);
     }
 }
 async function related(raw: unknown) {

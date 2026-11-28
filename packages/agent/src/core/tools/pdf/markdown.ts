@@ -1,7 +1,6 @@
 import fs from 'fs/promises';
 import { existsSync, readdirSync } from 'fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'path';
-import { mdToPdf } from 'md-to-pdf';
 import type { PageRange } from './lib/pdf2md.js';
 import { PdfParseResult, pdf2md } from './lib/pdf2md.js';
 import { CONFIG_FILE } from '../../config.js';
@@ -299,6 +298,7 @@ export async function parseMarkdownToPdf(markdown: string, options: any = {}): P
             };
         }
         
+        const {mdToPdf}=await import('md-to-pdf');
         const pdf = await mdToPdf({ content: markdown }, options);
 
         return pdf.content;

@@ -47,7 +47,7 @@ import {readOnlyCoalescer} from './runtime/read-only-coalescer.js';
 import {recordToolPerformance} from './runtime/agent-performance.js';
 import {SOURCE_BUFFER_TOOLS,withSourceBufferScope} from './runtime/memory-admission.js';
 import {invalidateSemanticProject} from './runtime/semantic-project-search.js';
-import {inferProjectAffinity} from './runtime/project-affinity.js';
+import {inferProjectAffinity,invalidateProjectAffinity} from './runtime/project-affinity.js';
 import {runProjectPreflight} from './runtime/preflight-self-heal.js';
 import {classifyHeavyCodeModeTask} from './runtime/heavy-task-policy.js';
 import {isTrackedMutation,recordProjectMutation,recordProjectVerification,completedVerification,
@@ -295,7 +295,11 @@ export async function callTool(name: string, args: Args): Promise<ToolResult> {
         }
       }
     };
-    const invokeHandler=(callArgs:Args)=>SOURCE_BUFFER_TOOLS.has(name)?withSourceBufferScope(async()=>await handler!(callArgs) as ToolResult):handler!(callArgs) as Promise<ToolResult>;
+    let atomicMutationPaths:readonly string[]|undefined;
+    const invokeHandler=(callArgs:Args)=>{
+      const invoke=()=>SOURCE_BUFFER_TOOLS.has(name)?withSourceBufferScope(async()=>await handler!(callArgs) as ToolResult):handler!(callArgs) as Promise<ToolResult>;
+      return atomicMutationPaths?withCallContext({...getCallContext()??parent,atomicMutationPaths},invoke):invoke();
+    };
     const perform=async()=>{
       checkCancelled();
       // Idempotent appends reconcile a previously completed operation before
@@ -352,7 +356,7 @@ export async function callTool(name: string, args: Args): Promise<ToolResult> {
         const same=(a:string,b:string)=>process.platform==='win32'?a.toLowerCase()===b.toLowerCase():a===b;
         const callArgs={...args,path:canonical};
         const shared=await readOnlyCoalescer.run(name,callArgs,parent.signal,
-          signal=>withCallContext({...parent,signal},()=>invokeHandler(callArgs)),'direct-native');
+          signal=>withCallContext({...parent,signal},()=>invokeHandler(callArgs)),'direct-native',canonical);
         checkCancelled();
         if(!shared.value.isError&&!same(await validatePath(original),canonical))throw new AgentError('FILE_CHANGED','Source path changed during shared read; request a fresh read.');
         return shared.value;
@@ -366,7 +370,21 @@ export async function callTool(name: string, args: Args): Promise<ToolResult> {
       :[];
     let semanticTargets:string[]|undefined;
     const freshnessBarrier=kind==='filesystem_mutation'||SEMANTIC_INVALIDATING_MUTATIONS.has(name)||['run_command','start_process','interact_with_process','set_config_value','git_stage','git_commit','git_push','call_plugin_tool'].includes(name);
-    if(freshnessBarrier)readOnlyCoalescer.beginMutation();
+    let releaseBarrier:(()=>void)|undefined;
+    if(freshnessBarrier){
+      // Scope only exact, atomic source-edit tools. Arbitrary commands,
+      // append, format handlers and structural edits retain the global barrier.
+      let scope:string[]|undefined;
+      if(['edit_files','edit_code_ranges','replace_symbol'].includes(name)){
+        const raw=name==='edit_files'&&Array.isArray(args.files)?args.files.map(f=>(f as {path?:unknown})?.path):[args.path];
+        if(raw.length&&raw.length<=50&&raw.every(p=>typeof p==='string')){
+          const paths=await Promise.all(raw.map(p=>validatePath(p as string).catch(()=>undefined)));
+          if(paths.every((p):p is string=>!!p&&!/(?:^|[\\/])(?:\.git|\.gitignore|\.ignore|\.rgignore|\.gitmodules|package\.json|pnpm-workspace\.yaml|pyproject\.toml|Cargo\.toml|go\.mod|deno\.json|composer\.json|tsconfig[^\\/]*\.json|jsconfig[^\\/]*\.json)(?:[\\/]|$)/i.test(p)))scope=paths;
+        }
+      }
+      if(scope){atomicMutationPaths=scope;releaseBarrier=readOnlyCoalescer.beginScopedMutation(scope);}
+      else{readOnlyCoalescer.beginMutation();releaseBarrier=()=>readOnlyCoalescer.endMutation();}
+    }
     try{
       // Nested/batched tools may share the remote call ID. Give each
       // individual execution a unique receipt identity to avoid collisions.
@@ -392,7 +410,9 @@ export async function callTool(name: string, args: Args): Promise<ToolResult> {
         }
       }
     }finally{
-      if(freshnessBarrier)readOnlyCoalescer.endMutation();
+      if(atomicMutationPaths&&!semanticTargets)readOnlyCoalescer.invalidate();
+      releaseBarrier?.();
+      if(freshnessBarrier){if(semanticTargets)for(const target of semanticTargets)invalidateProjectAffinity(target);else invalidateProjectAffinity();}
       // Invalidate after a failed/uncertain write too. A partial mutation
       // might have changed a file even if no successful reply was returned.
       // Native multi-file editors own their locks, so their execution kind

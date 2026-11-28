@@ -103,7 +103,7 @@ export class CodeGraph {
                 g.watcher = watch(root, { recursive: true, persistent: false }, (_event, name) => { if (name && slash(String(name)).split('/').some(p => IGNORED_DIRS.includes(p)))
                     return; target.dirty = true; target.version++; sharedProjectManifest.invalidate(root);
                     // Reuse the existing project watcher; no new OS handles.
-                    invalidateSemanticProject(name?path.resolve(root,String(name)):undefined);readOnlyCoalescer.invalidate(); });
+                    invalidateSemanticProject(name?path.resolve(root,String(name)):undefined);readOnlyCoalescer.invalidatePaths([root]); });
                 g.watcher.on('error', () => { g!.watcher?.close(); g!.watcher = undefined; g!.dirty = true;invalidateSemanticProject();readOnlyCoalescer.invalidate(); });
             }
             catch { /* Enumerate on each query when watching is unavailable. */ }
@@ -161,6 +161,8 @@ export class CodeGraph {
                     lastYield = Date.now();
                     checkCancelled();
                 }
+                // Another worker can consume the final file during the yield.
+                if(next>=selected.length)break;
                 const file = selected[next++];
                 if (Date.now() - started > 20000 || bytes > 16 * 1024 * 1024 || metadata > 4 * 1024 * 1024) {
                     partial = true;

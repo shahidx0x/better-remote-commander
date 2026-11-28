@@ -83,6 +83,9 @@ export interface SearchSessionOptions {
  */export class SearchManager {
   private sessions = new Map<string, SearchSession>();
   private sessionCounter = 0;
+  private completionWaiters=0;
+  private completionWaits=0;
+  completionStatus(){return {pending:this.completionWaiters,waits:this.completionWaits,pollingIntervals:0};}
   // Reserve capacity before validation/spawn so concurrent starts cannot
   // race past the two-worker cap. Queued calls don't start any processes.
   private pendingStarts = 0;
@@ -469,6 +472,22 @@ export interface SearchSessionOptions {
       const timer = setTimeout(done, Math.max(1, ms));
       proc.stdout?.once('data', done);
       proc.once('close', done);
+    });
+  }
+
+  /** One completion/timeout/abort subscription, no periodic polling. */
+  waitForCompletion(sessionId:string,ms:number):Promise<void>{
+    const signal=getCallContext()?.signal;signal?.throwIfAborted();
+    const session=this.sessions.get(sessionId);
+    if(!session||session.isComplete||ms<=0)return Promise.resolve();
+    if(this.completionWaiters>=64)return Promise.reject(new Error('SEARCH_BUSY: too many completion waiters.'));
+    this.completionWaiters++;this.completionWaits++;
+    return new Promise<void>((resolve,reject)=>{
+      let done=false;const proc=session.process;
+      const finish=(error?:unknown)=>{if(done)return;done=true;clearTimeout(timer);proc.off('close',complete);proc.off('error',complete);signal?.removeEventListener('abort',abort);this.completionWaiters--;if(error)reject(error);else resolve();};
+      const complete=()=>finish(),abort=()=>finish(signal?.reason??new Error('Search cancelled'));
+      const timer=setTimeout(complete,Math.max(1,ms));
+      proc.once('close',complete);proc.once('error',complete);signal?.addEventListener('abort',abort,{once:true});if(signal?.aborted)abort();else if(session.isComplete)complete();
     });
   }
 

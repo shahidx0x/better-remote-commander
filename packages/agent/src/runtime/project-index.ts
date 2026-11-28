@@ -50,10 +50,10 @@ export class ProjectIndex {
         e.watcher = watch(root, { recursive:true, persistent:false }, (_event,name) => {
           if (name && name.toString().split(/[\\/]/).some(p => EXCLUDED.includes(p))) return;
           entry.dirty = true; entry.version++;this.watcherEvents++;sharedProjectManifest.invalidate(root);
-          invalidateSemanticProject(name?path.resolve(root,String(name)):undefined);readOnlyCoalescer.invalidate();
+          invalidateSemanticProject(name?path.resolve(root,String(name)):undefined);readOnlyCoalescer.invalidatePaths([root]);
         });
         e.watching = true;
-        e.watcher.on('error', () => { entry.watcher?.close(); entry.watcher=undefined; entry.watching=false; entry.dirty=true; entry.version++;this.watcherFailures++;sharedProjectManifest.invalidate(root); });
+        e.watcher.on('error', () => { entry.watcher?.close(); entry.watcher=undefined; entry.watching=false; entry.dirty=true; entry.version++;this.watcherFailures++;sharedProjectManifest.invalidate(root);invalidateSemanticProject();readOnlyCoalescer.invalidate(); });
       } catch { e.watching=false;this.watcherFailures++; }
     }
     if (!watchFiles && e.watcher) { e.watcher.close(); e.watcher=undefined; e.watching=false; }

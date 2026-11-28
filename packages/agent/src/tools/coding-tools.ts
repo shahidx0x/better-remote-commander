@@ -30,7 +30,7 @@ import {harnessStateStore,semanticCacheStore,callOutcomeStore,mutationReceiptSto
 import {automaticHashReuseStatus} from '../runtime/source-observations.js';
 import {sourcePageCacheGet,sourcePageCachePut,sourcePageCacheStatus} from '../runtime/source-page-cache.js';
 import {sensitive} from '../runtime/workspace.js';
-import {streamSourceWindow,sourceExtractionStatus} from '../runtime/source-window.js';
+import {streamSourceWindow,streamSourceRanges,sourceExtractionStatus} from '../runtime/source-window.js';
 import {countExact,buildExactReplacement,exactEditStatus} from '../runtime/exact-edit.js';
 import {sourceByteAdmission} from '../runtime/memory-admission.js';
 
@@ -119,10 +119,10 @@ async function readCodeFile(raw:unknown):Promise<ToolResult> {
 async function readCodeContext(raw:unknown):Promise<ToolResult> {
   const a=ContextSchema.parse(raw);
   const root=await validatePath(a.path);
-  const started=await searchManager.startSearch({rootPath:root,pattern:a.pattern,searchType:'content',literalSearch:a.literalSearch,filePattern:a.filePattern,maxResults:a.maxResults,contextLines:0,timeout:15000,ignoreCase:false});
+  const started=await searchManager.startSearch({rootPath:root,pattern:a.pattern,searchType:'content',literalSearch:a.literalSearch,filePattern:a.filePattern,maxResults:a.maxResults,contextLines:0,timeout:15000,ignoreCase:false,skipInitialWait:true});
   const deadline=Date.now()+15000;
   try {
-    while(!searchManager.readSearchResults(started.sessionId,0,0).isComplete && Date.now()<deadline) { checkCancelled();await new Promise(r=>setTimeout(r,20)); }
+    await searchManager.waitForCompletion(started.sessionId,Math.max(0,deadline-Date.now()));
     const found=searchManager.readSearchResults(started.sessionId,0,a.maxResults);
     if(found.isError && !found.results.length) throw new AgentError('SEARCH_FAILED',found.error??'Search failed.');
     const grouped=new Map<string,number[]>();
@@ -138,16 +138,15 @@ async function readCodeContext(raw:unknown):Promise<ToolResult> {
     for(const [file,positions] of grouped) {
       checkCancelled();
       const valid=await validatePath(file);
-      const bytes=await readBounded(valid);
-      const lines=decodeCode(bytes).split('\n');
       const ranges:{from:number;to:number}[]=[];
       for(const line of positions.sort((x,y)=>x-y)) {
-        const from=Math.max(1,line-a.contextLines),to=Math.min(lines.length,line+a.contextLines);
+        const from=Math.max(1,line-a.contextLines),to=line+a.contextLines;
         const previous=ranges.at(-1);
         if(previous && from<=previous.to+1)previous.to=Math.max(previous.to,to);else ranges.push({from,to});
       }
-      const snippets=ranges.map(r=>{const text=lines.slice(r.from-1,r.to).join('\n');const shown=text.slice(0,Math.max(0,budget));budget-=shown.length;return {...r,text:shown,truncated:shown.length<text.length};});
-      files.push({path:valid,sha256:sha256(bytes),matchLines:positions,snippets});
+      const page=await streamSourceRanges(valid,ranges.map(r=>({startLine:r.from,endLine:r.to})),budget);
+      const snippets=ranges.map((r,i)=>{const x=page.ranges[i];budget-=x.text.length;return {...r,to:Math.min(r.to,page.totalLines),...x};});
+      files.push({path:valid,sha256:page.sha256,matchLines:positions,snippets});
       if(budget<=0)break;
     }
     return result({files,matches:found.totalMatches,incomplete:found.wasIncomplete || !found.isComplete,truncated:fileCapReached || budget<=0 || grouped.size>files.length,note:'Line numbers are one-based. Files are read fresh after searching; hashes describe returned file snapshots, not an atomic project snapshot.'});
