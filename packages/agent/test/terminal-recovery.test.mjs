@@ -25,7 +25,7 @@ test('paired terminal journal encrypts a bounded output tail and restores it aft
  assert.equal(await saveTerminalSnapshot(snapshot),true);
  await flushTerminalJournal();
  const file=path.join(root,'home','terminal-journal');
- const found=await fs.readdir(file);
+ const found=(await fs.readdir(file)).filter(n=>/^[a-f0-9]{64}\.json$/.test(n));
  assert.equal(found.length,1);
  const encrypted=await fs.readFile(path.join(file,found[0]),'utf8');
  assert.equal(encrypted.includes('TOP_SECRET_DIAGNOSTIC'),false,'no plaintext output stored at rest');

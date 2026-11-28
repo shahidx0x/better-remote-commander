@@ -228,7 +228,8 @@ export class TerminalManager {
   private outputWaitCount=0;
   private outputWakeups=0;
   private outputTimeouts=0;
-  outputWaitStatus(){return {pending:this.outputWaitCount,wakeups:this.outputWakeups,timeouts:this.outputTimeouts,pollingIntervals:0};}
+  private promptChecks=0;
+  outputWaitStatus(){return {pending:this.outputWaitCount,wakeups:this.outputWakeups,timeouts:this.outputTimeouts,promptChecks:this.promptChecks,pollingIntervals:0};}
   private notifyOutput(pid:number){for(const fn of this.outputWaiters.get(pid)??[])fn();}
   /** Await actual output/exit events, not a recurring poll timer. Explicit
    * cursors consume only stable lines while running; the final fragment is
@@ -451,7 +452,7 @@ export class TerminalManager {
       const resolveOnce = (result: CommandExecutionResult) => {
         if (resolved) return;
         resolved = true;
-        if (periodicCheck) clearInterval(periodicCheck);
+        if (periodicCheck) clearTimeout(periodicCheck);
         if (waitTimer) clearTimeout(waitTimer);
 
         // Add timing info if requested
@@ -472,6 +473,17 @@ export class TerminalManager {
         resolve(result);
       };
 
+      // Schedule at most one analysis for changed output, no recurring timer
+      // on a quiet process. Preserve the original 100ms detection cadence.
+      const schedulePromptCheck=()=>{
+        if(resolved||periodicCheck)return;
+        periodicCheck=setTimeout(()=>{
+          periodicCheck=null;if(resolved||!output.length)return;
+          this.promptChecks++;
+          const state=analyzeProcessState(output,childProcess.pid);
+          if(state.isWaitingForInput){session.isBlocked=true;exitReason='early_exit_periodic_check';resolveOnce({pid:childProcess.pid!,output,isBlocked:true});}
+        },100);
+      };
       // Now that resolveOnce exists, route process errors into it: an error after
       // a successful spawn means the process is gone, so the caller must not sit
       // waiting for output that will never arrive.
@@ -501,13 +513,13 @@ export class TerminalManager {
 
         // `output` only feeds the wait-phase result and prompt/state detection,
         // so stop growing it once resolved and keep only a bounded tail.
-        if (!resolved) output = keepRecentTerminalOutput(output, text);
+        if (!resolved) {output = keepRecentTerminalOutput(output, text);schedulePromptCheck();}
         // Append to line-based buffer
         this.appendToLineBuffer(session, text);
         this.snapshotIfDue(session);
 
         // Record output event if collecting timing
-        if (collectTiming && outputEvents.length < 128) {
+        if (!resolved && collectTiming && outputEvents.length < 128) {
           outputEvents.push({
             timestamp: now,
             deltaMs: now - startTime,
@@ -541,13 +553,13 @@ export class TerminalManager {
         if (!firstOutputTime) firstOutputTime = now;
         lastOutputTime = now;
 
-        if (!resolved) output = keepRecentTerminalOutput(output, text);
+        if (!resolved) {output = keepRecentTerminalOutput(output, text);schedulePromptCheck();}
         // Append to line-based buffer
         this.appendToLineBuffer(session, text);
         this.snapshotIfDue(session);
 
         // Record output event if collecting timing
-        if (collectTiming && outputEvents.length < 128) {
+        if (!resolved && collectTiming && outputEvents.length < 128) {
           outputEvents.push({
             timestamp: now,
             deltaMs: now - startTime,
@@ -557,22 +569,6 @@ export class TerminalManager {
           });
         }
       });
-
-      // Periodic comprehensive check every 100ms
-      periodicCheck = setInterval(() => {
-        if (output.length > 0) {
-          const processState = analyzeProcessState(output, childProcess.pid);
-          if (processState.isWaitingForInput) {
-            session.isBlocked = true;
-            exitReason = 'early_exit_periodic_check';
-            resolveOnce({
-              pid: childProcess.pid!,
-              output,
-              isBlocked: true
-            });
-          }
-        }
-      }, 100);
 
       // Timeout only controls how long the initial request waits, not how
       // long the child may run. Clear it on every early resolution.
@@ -713,7 +709,7 @@ export class TerminalManager {
     session.lastJournalAt=Date.now();
     void saveTerminalSnapshot({sessionId:session.sessionId,pid:session.pid,
       startedAt:session.startTime.getTime(),endedAt:state==='running'?undefined:Date.now(),
-      state,exitCode,evictedLines:session.evictedLines,lines:session.outputLines.slice()});
+      state,exitCode,evictedLines:session.evictedLines,lines:session.outputLines});
   }
   private snapshotIfDue(session:TerminalSession):void{
     if(Date.now()-(session.lastJournalAt??0)>=2000)this.snapshot(session,'running',null);

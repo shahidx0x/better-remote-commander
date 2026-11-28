@@ -25,7 +25,7 @@ test('completed result is encrypted before send, recovered after process restart
   const id=randomUUID(),secret='ULTRA_SECRET_NOT_PLAINTEXT_SPOOL_87382';
   const s=new ResultSpool('dev-one',token,'wss://example.test/ws');
   assert.equal(await s.save(id,'run_command',{content:[{type:'text',text:secret}]}),true);
-  const files=await readdir(path.join(dir,'result-spool'));
+  const files=(await readdir(path.join(dir,'result-spool'))).filter(n=>/^[a-f0-9]{64}\.json$/.test(n));
   assert.equal(files.length,1);
   assert.ok(!files[0].includes(id));
   const bytes=await readFile(path.join(dir,'result-spool',files[0]),'utf8');

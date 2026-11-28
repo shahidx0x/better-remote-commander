@@ -114,7 +114,7 @@ async function cleanFamily(root:string,policy:Policy,now:number):Promise<Retenti
  const adopted=await fs.lstat(path.join(folder,'.brc-owned')).then(s=>s.isFile()&&!s.isSymbolicLink()).catch(()=>false);
  const adoptedJobs=policy.name==='jobs'&&adopted;
  const operational=adopted?operationalStores.find(s=>s.name===policy.name):undefined;
- if(operational){try{Object.assign(result,await operational.maintain(policy.name==='job-output'?'spill':'receipt',policy.maxFiles,now));}catch{result.failures++;}return result;}
+ if(operational){try{Object.assign(result,await operational.maintain(policy.name==='job-output'?'spill':policy.name==='task-checkpoints'||policy.name==='worker-plan-checkpoints'?'checkpoint':'receipt',policy.maxFiles,now));}catch{result.failures++;}return result;}
  const records:FileInfo[]=[],temps:FileInfo[]=[];
  let handle:Awaited<ReturnType<typeof fs.opendir>>|undefined;
  try{

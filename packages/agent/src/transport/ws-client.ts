@@ -9,7 +9,7 @@ import { PluginAdmin } from './plugin-admin.js';
 import { isTermuxRuntime } from '../runtime/platform-capabilities.js';
 import {lightweightConcurrencyLimit} from '../runtime/parallel-capacity.js';
 import {systemPressureStatus} from '../runtime/system-pressure.js';
-import { boundedAgentFrame,recordResultFrameQueued } from './result-budget.js';
+import { boundedAgentFrame,recordResultFrameQueued,prepareDurableResultFrame } from './result-budget.js';
 import { connectionHealth } from './connection-health.js';
 import { ResultSpool } from './result-spool.js';
 import {beginCallOutcome,settleCallOutcome,lookupCallOutcome,acknowledgeCallOutcome,type CallOutcomeRecord} from '../runtime/call-outcomes.js';
@@ -41,10 +41,15 @@ export class WsClient {
  private readonly spool:ResultSpool;
  private probeTimer?:NodeJS.Timeout;
  private probeCursor=0;
- private replayLane:Promise<void>=Promise.resolve();
+ private replayDrain?:Promise<void>;
+ private replayInFlight?:{id:string;ws:WebSocket};
+ private replayPending=new Map<string,WebSocket>();
+ private replaySkipped=0;
+ private probing?:WebSocket;
+ private readonly toolReadOnly=new Map<string,boolean>();
  private replayAttempts=new Map<string,{at:number;attempts:number}>();
  readonly wsUrl:string;
- constructor(private readonly opts:WsClientOptions){this.log=opts.log??(()=>{});this.wsUrl=WsClient.toWsUrl(opts.relayUrl);this.plugins=new PluginAdmin(m=>this.send(m),this.log);this.spool=new ResultSpool(opts.deviceId,opts.token,this.wsUrl);}
+ constructor(private readonly opts:WsClientOptions){this.log=opts.log??(()=>{});this.wsUrl=WsClient.toWsUrl(opts.relayUrl);this.plugins=new PluginAdmin(m=>this.send(m),this.log);this.spool=new ResultSpool(opts.deviceId,opts.token,this.wsUrl);for(const t of opts.tools)this.toolReadOnly.set(t.name,t.annotations?.readOnlyHint===true);}
  static toWsUrl(url:string):string{
   const u=new URL(url);
   if(!['http:','https:','ws:','wss:'].includes(u.protocol)||u.username||u.password||u.search||u.hash)throw new Error('Use a relay base URL without credentials, query or fragment.');
@@ -55,8 +60,8 @@ export class WsClient {
  }
  start():void{if(this.ws)return;this.stopped=false;this.welcomed=false;this.plugins.start();this.connect();}
  /** O(1) live console status; no heartbeat poll or network request. */
- status(){return {online:this.welcomed && this.ws?.readyState===WebSocket.OPEN,connecting:!!this.ws&&this.ws.readyState===WebSocket.CONNECTING,inFlight:this.callsInFlight,health:connectionHealth.snapshot(),resultSpool:this.spool.status()};}
- stop():void{this.stopped=true;this.welcomed=false;this.plugins.stop();clearTimeout(this.pongTimer);clearTimeout(this.reconnectTimer);clearInterval(this.probeTimer);this.scheduler.cancelAll('Agent stopping.');this.codeModeCalls.cancelAll('Agent stopping.');const ws=this.ws;this.ws=null;ws?.close(1000,'agent stopped');}
+ status(){return {online:this.welcomed && this.ws?.readyState===WebSocket.OPEN,connecting:!!this.ws&&this.ws.readyState===WebSocket.CONNECTING,inFlight:this.callsInFlight,health:connectionHealth.snapshot(),resultSpool:this.spool.status(),replayPending:this.replayPending.size,replaySkipped:this.replaySkipped};}
+ stop():void{this.stopped=true;this.welcomed=false;this.plugins.stop();clearTimeout(this.pongTimer);clearTimeout(this.reconnectTimer);clearInterval(this.probeTimer);this.replayPending.clear();this.spool.clearProbeCache();this.scheduler.cancelAll('Agent stopping.');this.codeModeCalls.cancelAll('Agent stopping.');const ws=this.ws;this.ws=null;ws?.close(1000,'agent stopped');}
  /** Pause only when idle: opening settings never cancels an in-flight tool call. */
  pauseForSettings():boolean{if(this.callsInFlight>0)return false;this.settingsPaused=true;return true;}
  resumeAfterSettings():void{this.settingsPaused=false;}
@@ -71,7 +76,7 @@ export class WsClient {
   ws.on('unexpected-response',(_req,res)=>{unauthorized=res.statusCode===401||res.statusCode===403;connectionHealth.record('socket_error',`HTTP_${res.statusCode??'UNKNOWN'}`);this.log('error',`Relay refused connection: HTTP ${res.statusCode}`);res.resume();ws.terminate();});
   ws.on('close',(code)=>{
    if(this.ws!==ws)return;
-   clearTimeout(this.pongTimer);clearInterval(this.probeTimer);this.ws=null;this.welcomed=false;
+   clearTimeout(this.pongTimer);clearInterval(this.probeTimer);this.replayPending.clear();this.ws=null;this.welcomed=false;
    connectionHealth.record('disconnected',code,this.callsInFlight);
    this.scheduler.cancelAll('Relay disconnected; active operations are not automatically retried.');
    this.codeModeCalls.cancelAll('Relay disconnected; active operations are not automatically retried.');
@@ -99,18 +104,16 @@ export class WsClient {
    case 'cancel':if(typeof msg.id==='string')cancelOperation(msg.id);return;
    case 'result_ack':
      if(msg.relayPersisted===true&&typeof msg.id==='string'&&msg.id.length>=8&&msg.id.length<=100)
-       {this.replayAttempts.delete(msg.id);
+       {this.replayAttempts.delete(msg.id);this.replayPending.delete(msg.id);
         void Promise.all([acknowledgeCallOutcome(msg.id),this.spool.ack(msg.id)]);}
      return;
    case 'result_request':
      if(typeof msg.id==='string'){
       const id=msg.id;
-      // Serialise at most 32 replay requests per probe so a reconnect does
-      // not flood the WebSocket with 16 MiB of stored outputs at once.
-      this.replayLane=this.replayLane.catch(()=>{}).then(async()=>{
-       await new Promise<void>(resolve=>setTimeout(resolve,100));
-       await this.replayResult(id,ws);
-      });
+      // Duplicate/stale requests cannot accumulate an unbounded promise
+      // chain. A skipped ID remains in the spool for the next normal probe.
+      if(!/^[0-9a-f-]{36}$/i.test(id)||this.replayPending.has(id)||(this.replayInFlight?.id===id&&this.replayInFlight.ws===ws)||this.replayPending.size>=64){this.replaySkipped++;return;}
+      this.replayPending.set(id,ws);this.drainReplays();
      }
      return;
    case 'call':await this.handleCall(msg,ws);return;
@@ -130,7 +133,7 @@ export class WsClient {
   let out:ToolResult,receipt:CallOutcomeRecord|null=null;
   // Read-only commands can safely be reissued as fresh reads after a
   // disconnect. Only potentially side-effecting calls need durable metadata.
-  const maybeMutation=this.opts.tools.find(t=>t.name===msg.tool)?.annotations?.readOnlyHint!==true;
+  const maybeMutation=this.toolReadOnly.get(msg.tool)!==true;
   try{
    if(this.seen.has(msg.id))throw new AgentError('DUPLICATE_CALL',
      'This request was already received; never re-run a mutation based on a duplicate call id.');
@@ -161,27 +164,40 @@ export class WsClient {
   out={...out,_meta:{...out._meta,agentQueueMs:Math.max(0,Math.round(executionStarted-received)),agentTotalMs:Math.round(performance.now()-received)}};
   // Freeze a bounded, encrypted result before transmitting it. An agent or
   // relay restart can then resend the RESULT without executing the tool again.
-  if(msg.durable===true){
-   const safe=boundedAgentFrame({type:'result',id:msg.id,result:out});
-   const parsed=JSON.parse(safe.encoded) as {result?:ToolResult};
-   if(parsed.result){
-    await this.spool.save(msg.id,msg.tool,parsed.result);
-    out=parsed.result;
-   }
-  }
+  const prepared=msg.durable===true?prepareDurableResultFrame(msg.id,out):undefined;
+  if(prepared)await this.spool.saveEncoded(msg.id,msg.tool,prepared.resultJson);
   // Never route an old connection's result onto a new connection.
-  if(this.ws===ws)this.send({type:'result',id:msg.id,result:out},ws);
+  if(this.ws===ws)this.send({type:'result',id:msg.id,result:out},ws,prepared);
   else connectionHealth.record('result_dropped','STALE_CONNECTION',this.callsInFlight);
   } finally {this.callsInFlight--;}
  }
  private async probeResults(ws:WebSocket):Promise<void>{
-  if(this.ws!==ws||!this.welcomed||ws.readyState!==WebSocket.OPEN)return;
+  if(this.ws!==ws||!this.welcomed||ws.readyState!==WebSocket.OPEN||this.probing===ws)return;
+  this.probing=ws;
+  try{
   const ids=await this.spool.ids();
   if(!ids.length)return;
   if(this.probeCursor>=ids.length)this.probeCursor=0;
   const group=ids.slice(this.probeCursor,this.probeCursor+32);
   this.probeCursor=(this.probeCursor+group.length)%ids.length;
   if(this.ws===ws&&this.welcomed)this.send({type:'result_probe',ids:group},ws);
+  }finally{if(this.probing===ws)this.probing=undefined;}
+ }
+ private drainReplays(){
+  if(this.replayDrain)return;
+  const work=Promise.resolve().then(async()=>{
+   while(this.replayPending.size){
+    const [id,ws]=this.replayPending.entries().next().value!;this.replayPending.delete(id);
+    if(this.ws!==ws||!this.welcomed)continue;
+    this.replayInFlight={id,ws};
+    try{
+     await new Promise<void>(resolve=>setTimeout(resolve,100));
+     await this.replayResult(id,ws);
+    }catch{connectionHealth.record('relay_error','RESULT_REPLAY_FAILED');}
+    finally{this.replayInFlight=undefined;}
+   }
+  }).finally(()=>{if(this.replayDrain===work)this.replayDrain=undefined;if(this.replayPending.size)this.drainReplays();});
+  this.replayDrain=work;
  }
  private async replayResult(id:string,ws:WebSocket):Promise<void>{
   if(this.ws!==ws||!this.welcomed||ws.readyState!==WebSocket.OPEN)return;
@@ -192,18 +208,19 @@ export class WsClient {
   const saved=await this.spool.get(id);
   if(!saved)return;
   const frame:AgentMessage={type:'result_replay',id,tool:saved.tool,result:saved.result};
-  if(Buffer.byteLength(JSON.stringify(frame),'utf8')>512*1024)return;
+  const encoded=JSON.stringify(frame),bytes=Buffer.byteLength(encoded,'utf8');
+  if(bytes>512*1024)return;
   if(this.ws===ws&&this.welcomed){
-   this.spool.recordReplay();this.send(frame,ws);
+   this.spool.recordReplay();this.send(frame,ws,{encoded,replaced:false,bytes});
    this.replayAttempts.set(id,{at:Date.now(),attempts:(previous?.attempts??0)+1});
    if(this.replayAttempts.size>256)this.replayAttempts.delete(this.replayAttempts.keys().next().value!);
   }
  }
- private send(msg:AgentMessage,ws=this.ws):void{
+ private send(msg:AgentMessage,ws=this.ws,prepared?:{encoded:string;replaced:boolean;bytes:number}):void{
   if(ws?.readyState!==WebSocket.OPEN){if(msg.type==='result')connectionHealth.record('result_dropped','NOT_CONNECTED',this.callsInFlight);return;}
   let encoded:string,replaced=false;
   try {
-    const frame=boundedAgentFrame(msg);
+    const frame=prepared??boundedAgentFrame(msg);
     replaced=frame.replaced;
     encoded=frame.encoded;
     if(frame.replaced){connectionHealth.record('result_dropped','OVERSIZED_RESULT',this.callsInFlight);this.log('warn','Oversized/invalid result replaced with bounded recovery error; call '+(msg.type==='result'?msg.id:'?'));}
@@ -215,7 +232,7 @@ export class WsClient {
   if(ws.bufferedAmount>8*1024*1024){connectionHealth.record('send_backpressure','BUFFER_LIMIT',this.callsInFlight);ws.terminate();return;}
   try{
     ws.send(encoded);
-    if(msg.type==='result')recordResultFrameQueued(encoded,replaced);
+    if(msg.type==='result')recordResultFrameQueued(encoded,replaced,prepared?.bytes);
   }catch{connectionHealth.record('socket_error','SEND_FAILED');ws.terminate();}
  }
  private deviceInfo():DeviceInfo{return{deviceId:this.opts.deviceId,name:this.opts.name,platform:isTermuxRuntime()?'android':process.platform,arch:process.arch,hostname:os.hostname(),agentVersion:this.opts.agentVersion,coreVersion:this.opts.coreVersion};}

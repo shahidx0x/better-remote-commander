@@ -2,12 +2,9 @@
  * Stores goals/scopes and source hashes, never tool transcripts or file content.
  * Activated for explicit coding_session workflows; BRC_TASK_PERSIST=0 opts out.
  */
-import fs from 'node:fs/promises';
 import path from 'node:path';
-import { randomBytes } from 'node:crypto';
-import { homeDir } from '../transport/pairing.js';
+import {taskCheckpointStore} from './bounded-local-store.js';
 
-const MAX_RECORD_BYTES=512*1024;
 const MAX_SESSIONS=8;
 const TTL_MS=7*24*60*60*1000;
 const ID=/^[0-9a-f]{8}-[0-9a-f-]{27,50}$/i;
@@ -26,8 +23,7 @@ export interface TaskCheckpoint {
  events:{at:number;type:TaskCheckpointEvent}[];
 }
 export const checkpointEnabled=()=>process.env.BRC_TASK_PERSIST!=='0';
-const dir=()=>path.join(homeDir(),'task-checkpoints');
-const filename=(id:string)=>{if(!ID.test(id))throw new Error('Invalid task checkpoint ID');return path.join(dir(),id+'.json');};
+
 
 function valid(value:unknown):value is TaskCheckpoint {
  if(!value || typeof value!=='object')return false;
@@ -45,40 +41,24 @@ function valid(value:unknown):value is TaskCheckpoint {
 }
 
 export async function saveTaskCheckpoint(data:TaskCheckpoint):Promise<boolean>{
- if(!checkpointEnabled() || !valid(data))return false;
- const bytes=Buffer.from(JSON.stringify(data),'utf8');
- if(bytes.length>MAX_RECORD_BYTES)return false;
- const dest=filename(data.id);
- const temp=path.join(dir(),data.id+'.'+process.pid+'.'+randomBytes(5).toString('hex')+'.tmp');
- try {
-  await fs.mkdir(dir(),{recursive:true,mode:0o700});
-  await fs.writeFile(temp,bytes,{flag:'wx',mode:0o600});
-  await fs.rename(temp,dest);
-  const entries=(await fs.readdir(dir())).filter(n=>ID.test(n.replace(/\.json$/,''))&&n.endsWith('.json'));
-  const stats=await Promise.all(entries.map(async name=>({name,mtime:(await fs.stat(path.join(dir(),name))).mtimeMs})));
-  stats.sort((a,b)=>b.mtime-a.mtime);
-  await Promise.all(stats.slice(MAX_SESSIONS).map(e=>fs.unlink(path.join(dir(),e.name)).catch(()=>{})));
-  return true;
- }catch{return false;}finally{await fs.unlink(temp).catch(()=>{});}
+ if(!checkpointEnabled()||!valid(data))return false;
+ try{await taskCheckpointStore.put('checkpoint',data.id,data,{keep:MAX_SESSIONS,skipIdentical:data.state==='active'});return true;}
+ catch{return false;}
 }
 export async function loadTaskCheckpoints():Promise<TaskCheckpoint[]>{
  if(!checkpointEnabled())return [];
  try{
-  const names=(await fs.readdir(dir())).filter(n=>n.endsWith('.json')&&ID.test(n.slice(0,-5)));
-  const entries=await Promise.all(names.slice(0,MAX_SESSIONS*2).map(async n=>{
-   try{
-    const pathname=path.join(dir(),n);
-    const st=await fs.stat(pathname);
-    if(st.size>MAX_RECORD_BYTES || st.size<10)return null;
-    const data=JSON.parse(await fs.readFile(pathname,'utf8')) as unknown;
-    if(!valid(data)||n!==data.id+'.json'||Date.now()-data.touchedAt>TTL_MS)return null;
-    return data;
-   }catch{return null;}
-  }));
-  return entries.filter((e):e is TaskCheckpoint=>!!e).sort((a,b)=>b.touchedAt-a.touchedAt).slice(0,MAX_SESSIONS);
+  const rows=await taskCheckpointStore.listAccountedMetadata('checkpoint',MAX_SESSIONS*2),found:TaskCheckpoint[]=[];
+  for(const row of rows){
+   try{const snap=await taskCheckpointStore.getSnapshot<TaskCheckpoint>('checkpoint',row.id);
+    if(snap&&valid(snap.value)&&snap.value.id===row.id&&Date.now()-snap.value.touchedAt<=TTL_MS)found.push(snap.value);}
+   catch{}
+  }
+  return found.sort((a,b)=>b.touchedAt-a.touchedAt).slice(0,MAX_SESSIONS);
  }catch{return [];}
 }
 export async function deleteTaskCheckpoint(id:string):Promise<void>{
- if(!checkpointEnabled())return;
- try{await fs.unlink(filename(id));}catch{}
+ if(!checkpointEnabled()||!ID.test(id))return;
+ try{await taskCheckpointStore.remove('checkpoint',id);}catch{}
 }
+export const taskCheckpointStatus=()=>taskCheckpointStore.telemetry();

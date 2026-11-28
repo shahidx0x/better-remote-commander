@@ -140,6 +140,11 @@ test('graph resolves only changed import sources when provider topology is uncha
  for(let i=0;i<10;i++)await write('graph/filler'+i+'.ts','export const x'+i+'='+i+';\n');
  const graph=await codeGraph.get(base,30,undefined,true);
  assert.equal(graph.connectionMode,'full');assert.equal(graph.connectionSources,13);
+ // This benchmark exercises the deterministic resolver; a watcher event
+ // arriving during a build intentionally triggers the conservative full path.
+ // Watcher-driven invalidation has its own integration coverage.
+ graph.watcher?.close();graph.watcher=undefined;
+ await new Promise(resolve=>setImmediate(resolve));
  const rev=graph.graphRevision;
  await fs.writeFile(f,'import {b} from "./b.js";\nexport const c=b;\n');
  await new Promise(r=>setTimeout(r,75));codeGraph.invalidate(f);

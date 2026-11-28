@@ -13,7 +13,7 @@ let cpuEwma=0;
 let lastCpu:CpuTotals|undefined;
 let expected=Date.now()+SAMPLE_MS;
 let lagSamples:number[]=[];
-let lastSampleAt=0;
+let lastSampleAt=0,cachedLagP95=0;
 
 function totals():CpuTotals{
   let idle=0,total=0;
@@ -42,7 +42,7 @@ function sample(){
   lagSamples.push(lag);
   if(lagSamples.length>MAX_LAG_SAMPLES)lagSamples.shift();
   expected=now+SAMPLE_MS;
-  lastSampleAt=now;
+  cachedLagP95=Math.round(percentile(lagSamples,0.95));lastSampleAt=now;
 }
 lastCpu=totals();
 const timer=setInterval(sample,SAMPLE_MS);
@@ -63,7 +63,7 @@ function scaleFor(level:PressureLevel){
 export function systemPressureStatus(){
   const totalBytes=os.totalmem(),freeBytes=os.freemem();
   const freeRatio=totalBytes?freeBytes/totalBytes:1;
-  const lagP95Ms=Math.round(percentile(lagSamples,0.95));
+  const lagP95Ms=cachedLagP95;
   const cpuUtilization=Math.max(0,Math.min(1,cpuEwma));
   const level=levelFor(cpuUtilization,freeRatio,freeBytes,lagP95Ms);
   const scale=scaleFor(level);

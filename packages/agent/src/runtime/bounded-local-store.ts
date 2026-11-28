@@ -10,7 +10,7 @@ import os from 'node:os';
 import {storageIoAdmission} from './resource-admission.js';
 import lockfile from 'proper-lockfile';
 import path from 'node:path';
-import {randomBytes} from 'node:crypto';
+import {randomBytes,createHash} from 'node:crypto';
 import {homeDir} from '../transport/pairing.js';
 import {AgentError} from './errors.js';
 
@@ -19,7 +19,9 @@ const NAME=/^[a-z][a-z0-9-]{0,31}$/;
 const ID=/^[a-zA-Z0-9._-]{1,128}$/;
 const OWNED_RECORD=/^[a-z][a-z0-9-]{0,31}--[a-zA-Z0-9._-]{1,128}\.json$/;
 const MAX_SCAN=4096;
-type LegacyFamily='call-outcomes'|'mutation-receipts'|'job-output';
+type LegacyFamily='call-outcomes'|'mutation-receipts'|'job-output'|'result-spool'|'terminal-journal'|'task-checkpoints'|'worker-plan-checkpoints'|'append-receipts';
+const CHECKPOINT_ID=/^[0-9a-f]{8}-[0-9a-f-]{27,50}$/i;
+const PLAN_ID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const RECEIPT_ID=/^[a-f0-9]{64}$/;
 const SPILL_ID=/^j[a-z0-9]{7,64}\.(?:[0-9]|[1-4][0-9])$/;
 const RECEIPT_TTL=7*24*60*60_000;
@@ -46,9 +48,9 @@ interface Entry {
 }
 interface Accounting {root:string;generation:string;stamp:string;at:number;rows:Map<string,Entry>;bytes:number;estimatedBytes:number}
 interface WriteLease {guard:()=>Promise<void>;mark:()=>Promise<string>;root:string;}
-export interface LocalWriteOptions{keep?:number;expectedRevision?:string|null;}
+export interface LocalWriteOptions{keep?:number;expectedRevision?:string|null;skipIdentical?:boolean;}
 export interface LocalWrite{category:string;id:string;value:unknown;options?:LocalWriteOptions;}
-interface PreparedWrite{category:string;id:string;dest:string;name:string;bytes:Buffer;keep?:number;expectedRevision?:string|null;}
+interface PreparedWrite{category:string;id:string;dest:string;name:string;bytes:Buffer;keep?:number;expectedRevision?:string|null;fingerprint?:string;}
 type Publication={bytes:number;pruned:number;metadata:LocalRecordMetadata};
 export interface LocalRecordMetadata {
   id:string;
@@ -111,7 +113,10 @@ export class BoundedLocalStore {
   private revisionConflicts=0;
   private protectedJobRecords=0;
   private orphanTempsRemoved=0;
-  telemetry(){return {transactions:this.transactions,batchTransactions:this.batchTransactions,batchRecords:this.batchRecords,revisionConflicts:this.revisionConflicts,protectedJobRecords:this.protectedJobRecords,orphanTempsRemoved:this.orphanTempsRemoved,accounting:{enabled:process.env.BRC_INCREMENTAL_STORAGE!=='0',hits:this.accountingHits,reconciliations:this.reconciliations,dirtyRefreshes:this.dirtyRefreshes,leaseConflicts:this.leaseConflicts,markerWrites:this.markerWrites,timestampSkips:this.timestampSkips,entries:this.accounting?.rows.size??0,estimatedBytes:this.accounting?.estimatedBytes??0,accountedBytes:this.accounting?.bytes??null,maxEstimatedBytes:ACCOUNT_BYTES,maxEntries:ACCOUNT_ENTRIES,reconcileMs:RECONCILE_MS,cooperatingWritersOnly:true}, scans:this.scans,metadataChecks:this.metadataChecks,recordReads:this.recordReads,recordWrites:this.recordWrites,quotaSorts:this.quotaSorts,filteredNames:this.filteredNames,combinedRetentions:this.combinedRetentions,rejectedIncompleteScans:this.rejectedIncompleteScans,metadataLookups:this.metadataLookups};}
+  private unchangedWrites=0;
+  private readOnlyAccountingHits=0;
+  private fingerprints=new Map<string,{signature:string;digest:string;at:number}>();
+  telemetry(){return {readOnlyAccountingHits:this.readOnlyAccountingHits,unchangedWrites:this.unchangedWrites,transactions:this.transactions,batchTransactions:this.batchTransactions,batchRecords:this.batchRecords,revisionConflicts:this.revisionConflicts,protectedJobRecords:this.protectedJobRecords,orphanTempsRemoved:this.orphanTempsRemoved,accounting:{enabled:process.env.BRC_INCREMENTAL_STORAGE!=='0',hits:this.accountingHits,reconciliations:this.reconciliations,dirtyRefreshes:this.dirtyRefreshes,leaseConflicts:this.leaseConflicts,markerWrites:this.markerWrites,timestampSkips:this.timestampSkips,entries:this.accounting?.rows.size??0,estimatedBytes:this.accounting?.estimatedBytes??0,accountedBytes:this.accounting?.bytes??null,maxEstimatedBytes:ACCOUNT_BYTES,maxEntries:ACCOUNT_ENTRIES,reconcileMs:RECONCILE_MS,cooperatingWritersOnly:true}, scans:this.scans,metadataChecks:this.metadataChecks,recordReads:this.recordReads,recordWrites:this.recordWrites,quotaSorts:this.quotaSorts,filteredNames:this.filteredNames,combinedRetentions:this.combinedRetentions,rejectedIncompleteScans:this.rejectedIncompleteScans,metadataLookups:this.metadataLookups};}
   constructor(
     readonly name:string,
     private readonly configuredMaxBytes:number,
@@ -132,16 +137,20 @@ export class BoundedLocalStore {
     const n=Number(process.env.BRC_JOB_OUTPUT_QUOTA_BYTES);
     return Number.isFinite(n)&&n>0?Math.min(this.configuredMaxBytes,Math.max(2*1024*1024,Math.floor(n))):this.configuredMaxBytes;
   }
+  private get ttl(){return this.family==='terminal-journal'?24*60*60_000:RECEIPT_TTL;}
+  private get syncDurable(){return this.durableEnvelope||this.family==='append-receipts';}
+  private get durableEnvelope(){return this.family==='terminal-journal'||this.family==='result-spool';}
+  private get familyCategory(){return this.family==='job-output'?'spill':this.durableEnvelope?'envelope':this.family==='task-checkpoints'||this.family==='worker-plan-checkpoints'?'checkpoint':'receipt';}
   private get suffix(){return this.family==='job-output'?'.spill':'.json';}
   private get suffixLength(){return this.suffix.length;}
   private get legacyLayout(){return this.legacyJobs||!!this.family;}
   root(){return path.join(homeDir(),this.name);}
   private marker(){return path.join(this.root(),'.brc-owned');}
   private prefix(category:string){
-    if(!NAME.test(category)||(this.legacyJobs&&category!=='job')||(this.family&&category!==(this.family==='job-output'?'spill':'receipt')))throw new AgentError('INVALID_ARGUMENT','Invalid local store category.');
+    if(!NAME.test(category)||(this.legacyJobs&&category!=='job')||(this.family&&category!==this.familyCategory))throw new AgentError('INVALID_ARGUMENT','Invalid local store category.');
     return this.legacyLayout?'':category+'--';
   }
-  private validId(id:string){return (this.legacyJobs?JOB_ID:this.family==='job-output'?SPILL_ID:this.family?RECEIPT_ID:ID).test(id);}
+  private validId(id:string){return (this.legacyJobs?JOB_ID:this.family==='job-output'?SPILL_ID:this.family==='task-checkpoints'?CHECKPOINT_ID:this.family==='worker-plan-checkpoints'?PLAN_ID:this.family?RECEIPT_ID:ID).test(id);}
   private ownedName(name:string){return this.legacyJobs?JOB_RECORD.test(name):this.family?name.endsWith(this.suffix)&&this.validId(name.slice(0,-this.suffixLength)):OWNED_RECORD.test(name);}
   private file(category:string,id:string){
     const prefix=this.prefix(category);
@@ -175,7 +184,7 @@ export class BoundedLocalStore {
     return root;
   }
   clearAccounting(){
-    this.accounting=undefined;this.dirtyNames.clear();
+    this.accounting=undefined;this.dirtyNames.clear();this.fingerprints.clear();
   }
   private async readGeneration(root:string):Promise<string|null>{
     const file=path.join(root,GENERATION);
@@ -257,6 +266,7 @@ export class BoundedLocalStore {
     if(a&&a.root===path.dirname(file)&&a.rows.get(path.basename(file))?.signature!==signature(st))this.clearAccounting();
   }
   private accountDelete(name:string){
+    this.fingerprints.delete(name);
     const a=this.accounting,row=a?.rows.get(name);
     if(a&&row){a.bytes-=row.bytes;a.estimatedBytes-=256+2*(row.file.length+row.name.length+row.signature.length);a.rows.delete(name);}
   }
@@ -348,6 +358,13 @@ export class BoundedLocalStore {
     throw new AgentError('LOCAL_STORE_SCAN_INCOMPLETE','Cannot safely account for local storage. Existing records were not replaced; inspect the owned store and retry.');
   }
   private async mayEvictJob(row:Entry){
+    if(this.family==='append-receipts'){
+      // A planned append is the only durable evidence of a possible write.
+      // Keep it until reconciled or until its existing retention TTL expires.
+      if(Date.now()-row.mtimeMs>this.ttl)return true;
+      if(row.bytes>this.maxRecordBytes)return false;
+      try{this.recordReads++;const r=JSON.parse(await fs.readFile(row.file,'utf8'));return r?.version===1&&r.state==='settled';}catch{return false;}
+    }
     if(!this.legacyJobs)return true;
     if(row.bytes>this.maxRecordBytes)return false;
     try{
@@ -373,7 +390,7 @@ export class BoundedLocalStore {
       const current=await fs.lstat(row.file);
       if(!current.isFile()||current.isSymbolicLink()||signature(current)!==row.signature){this.accounting=undefined;if(strict)throw new AgentError('LOCAL_STORE_CONFLICT','Quota candidate changed. Reconcile before publishing.');return false;}
       if(!explicit&&!await this.mayEvictJob(row))return false;
-      if(this.legacyJobs&&signature(await fs.lstat(row.file))!==row.signature){this.clearAccounting();if(strict)throw new AgentError('LOCAL_STORE_CONFLICT','Job record changed during retention.');return false;}
+      if((this.legacyJobs||this.family==='append-receipts')&&signature(await fs.lstat(row.file))!==row.signature){this.clearAccounting();if(strict)throw new AgentError('LOCAL_STORE_CONFLICT','Job record changed during retention.');return false;}
       await guard?.();
       await fs.unlink(row.file);
       this.accountDelete(row.name);
@@ -427,7 +444,16 @@ export class BoundedLocalStore {
     return run;
   }
   private prepare(category:string,id:string,value:unknown,options?:LocalWriteOptions):PreparedWrite{
-    const bytes=this.family==='job-output'&&Buffer.isBuffer(value)?Buffer.from(value):Buffer.from(JSON.stringify(value),'utf8');
+    let digest:string|undefined;
+    let bytes:Buffer;
+    if(options?.skipIdentical&&(this.family==='task-checkpoints'||this.family==='worker-plan-checkpoints')){
+      // Encode the stable checkpoint once. The touch timestamp is a
+      // heartbeat, not a change to verification, scope or worker revision.
+      const {touchedAt,...stable}=value as Record<string,unknown>;
+      const json=JSON.stringify(stable);
+      digest=createHash('sha256').update(json).digest('hex');
+      bytes=Buffer.from(json.slice(0,-1)+',"touchedAt":'+JSON.stringify(touchedAt)+'}','utf8');
+    }else bytes=this.family==='job-output'&&Buffer.isBuffer(value)?Buffer.from(value):Buffer.from(JSON.stringify(value),'utf8');
     if(this.family==='job-output'&&!Buffer.isBuffer(value))throw new AgentError('INVALID_ARGUMENT','Spill publication requires bytes.');
     if(bytes.length>this.maxRecordBytes)
       throw new AgentError('LOCAL_STORE_RECORD_TOO_LARGE',
@@ -437,7 +463,7 @@ export class BoundedLocalStore {
     const dest=this.file(category,id),name=path.basename(dest);
     if(options?.expectedRevision!==undefined&&options.expectedRevision!==null&&typeof options.expectedRevision!=='string')
       throw new AgentError('INVALID_ARGUMENT','Invalid expected local record revision.');
-    return {category,id,dest,name,bytes,keep,expectedRevision:options?.expectedRevision};
+    return {category,id,dest,name,bytes,keep,expectedRevision:options?.expectedRevision,fingerprint:options?.skipIdentical?(digest??createHash('sha256').update(bytes).digest('hex')):undefined};
   }
   async put(category:string,id:string,value:unknown,options?:LocalWriteOptions):Promise<Publication>{
     return (await this.publish([this.prepare(category,id,value,options)]))[0];
@@ -478,6 +504,14 @@ export class BoundedLocalStore {
       for(const w of items)if(w.expectedRevision!==undefined&&w.expectedRevision!==(entries.find(e=>e.name===w.name)?.signature??null)){
         this.revisionConflicts++;throw new AgentError('LOCAL_STORE_REVISION_CONFLICT','Local record revision changed. Read the current record before retrying.');
       }
+      // Skip only a validated exact recent checkpoint; never extend TTL or
+      // use a stale identity. Critical callers do not opt into this shortcut.
+      if(items.length===1&&items[0].fingerprint){
+        const w=items[0],old=entries.find(e=>e.name===w.name),known=this.fingerprints.get(w.name);
+        if(old&&known&&known.signature===old.signature&&known.digest===w.fingerprint&&Date.now()>=known.at&&Date.now()-known.at<5000){
+          this.unchangedWrites++;return [{bytes:old.bytes,pruned:0,metadata:metadata(w.id,old)}];
+        }
+      }
       // No batch member may be quota-evicted by a later member.
       if(items.reduce((n,w)=>n+w.bytes.length,0)>this.maxBytes)throw new AgentError('LOCAL_STORE_QUOTA','Batch targets cannot fit in the local store quota.');
       const generation=await lease.mark(),publishedRows:Publication[]=[];
@@ -487,10 +521,18 @@ export class BoundedLocalStore {
       const previous=entries.find(e=>e.name===name);
       let projected=accountedBytes-(previous?.bytes??0)+bytes.length;
       const retained=entries.filter(e=>e.name!==name);
+      // Never allow a burst of unresolved appends to evict their own
+      // evidence or silently exceed the count cap. Fail before project I/O.
+      if(this.family==='append-receipts'&&!previous&&keep!==undefined&&retained.filter(e=>this.ownedName(e.name)).length>=keep){
+        const trimmed=await this.trimRows(retained,category,keep-1,protectedNames,lease.guard);
+        for(let i=retained.length-1;i>=0;i--)if(trimmed.removedNames.has(retained[i].name))retained.splice(i,1);
+        projected-=trimmed.removedBytes;
+        if(retained.filter(e=>this.ownedName(e.name)).length>=keep)throw new AgentError('LOCAL_STORE_QUOTA','Append receipt capacity is occupied by unresolved records. Inspect existing outcomes before creating more.');
+      }
       const temp=dest+'.'+process.pid+'.'+randomBytes(5).toString('hex')+'.tmp';
       let pruned=0,staged:Stats|undefined;
       try{
-        if(this.family&&this.family!=='job-output'&&process.env.BRC_SYNC_RECOVERY_RECEIPTS==='1'){
+        if(this.syncDurable||(this.family&&this.family!=='job-output'&&process.env.BRC_SYNC_RECOVERY_RECEIPTS==='1')){
           const fd=await fs.open(temp,'wx',0o600);
           try{await fd.writeFile(bytes);await fd.sync();}finally{await fd.close();}
         }else await fs.writeFile(temp,bytes,{flag:'wx',mode:0o600});
@@ -521,6 +563,7 @@ export class BoundedLocalStore {
           }
         }
       }finally{await fs.unlink(temp).catch(()=>{});}
+      if(this.syncDurable){try{const fd=await fs.open(root,'r');try{await fd.sync();}finally{await fd.close();}}catch{/* Windows can decline directory sync. */}}
       this.recordWrites++;
       const current=await fs.lstat(dest);
       // Verify the published identity before trusting its metadata in a cache.
@@ -529,12 +572,13 @@ export class BoundedLocalStore {
         throw new AgentError('LOCAL_STORE_CONFLICT','Published local record changed unexpectedly; inspect before retrying.');
       const published=entry(dest,name,current);
       this.accountPut(published);
+      if(w.fingerprint){this.fingerprints.set(name,{signature:published.signature,digest:w.fingerprint,at:Date.now()});if(this.fingerprints.size>128)this.fingerprints.delete(this.fingerprints.keys().next().value!);}
       retained.push(published);
       // Same reconciled metadata, no second directory scan or ownership read.
       if(this.family){
         for(let i=retained.length-1;i>=0;i--){
           const row=retained[i];
-          if(!protectedNames.has(row.name)&&Date.now()-row.mtimeMs>RECEIPT_TTL&&await this.removeEntry(row,lease.guard)){
+          if(!protectedNames.has(row.name)&&Date.now()-row.mtimeMs>this.ttl&&await this.removeEntry(row,lease.guard)){
             projected-=row.bytes;retained.splice(i,1);pruned++;
           }
         }
@@ -622,11 +666,12 @@ export class BoundedLocalStore {
     }
     throw new AgentError('LOCAL_STORE_CONFLICT','Local record changed during snapshot read; retry.');
   }
-  async remove(category:string,id:string):Promise<void>{
+  async remove(category:string,id:string):Promise<boolean>{
     const file=this.file(category,id);
-    await this.serial(()=>this.lease(async lease=>{
+    if(!await this.exists())return false;
+    return this.serial(()=>this.lease(async lease=>{
       const st=await fs.lstat(file).catch((e:NodeJS.ErrnoException)=>{if(e.code==='ENOENT')return null;throw e;});
-      if(!st?.isFile()||st.isSymbolicLink())return;
+      if(!st?.isFile()||st.isSymbolicLink())return false;
       let {entries}=await this.accountingSnapshot(lease.root);
       let row=entries.find(x=>x.file===file);
       if(!row||row.signature!==signature(st)){
@@ -635,8 +680,43 @@ export class BoundedLocalStore {
       }
       const gen=await lease.mark();
       if(!await this.removeEntry(row,lease.guard,false,true))throw new AgentError('LOCAL_STORE_CONFLICT','Record could not be safely removed.');
-      await this.accountCommitted(lease.root,gen);
+      await this.accountCommitted(lease.root,gen);return true;
     }));
+  }
+  async exists(){const st=await fs.lstat(this.root()).catch(e=>{if((e as NodeJS.ErrnoException).code==='ENOENT')return null;throw e;});return !!st?.isDirectory()&&!st.isSymbolicLink();}
+  /** Fast metadata-only enumeration for cooperative stores. Never creates a
+   * missing store, and reconciles on generation change/expiry. */
+  async listAccountedMetadata(category:string,limit=100):Promise<LocalRecordMetadata[]>{
+    const prefix=this.prefix(category);
+    if(!await this.exists())return [];
+    const project=(entries:Entry[])=>entries.filter(e=>e.name.startsWith(prefix)&&this.validId(e.name.slice(prefix.length,-this.suffixLength)))
+      .sort(newest).slice(0,Math.max(1,Math.min(limit,500))).map(e=>metadata(e.name.slice(prefix.length,-this.suffixLength),e));
+    return this.serial(async()=>{
+      // This optimistic path serves discovery hints only. A later payload
+      // read validates file identity and authenticated content. It cannot
+      // authorize quota accounting, publication, deletion or execution.
+      const a=this.accounting,root=this.root();
+      if(process.env.BRC_INCREMENTAL_STORAGE!=='0'&&a?.root===root&&Date.now()-a.at<RECONCILE_MS&&this.dirtyNames.size===0){
+        await this.ensure();
+        const stamp=directoryStamp(await fs.lstat(root)),generation=await this.readGeneration(root);
+        if(this.accounting===a&&generation===a.generation&&stamp===a.stamp&&directoryStamp(await fs.lstat(root))===stamp){
+          this.readOnlyAccountingHits++;return project([...a.rows.values()]);
+        }
+      }
+      return this.lease(async lease=>project((await this.accountingSnapshot(lease.root)).entries));
+    });
+  }
+  /** Read only a bounded prefix of an identity-checked record. */
+  async readPrefix(category:string,id:string,expected:string,max=160):Promise<string|null>{
+    const file=this.file(category,id);await this.ensure();let fd:Awaited<ReturnType<typeof fs.open>>|undefined;
+    try{const before=await fs.lstat(file);this.metadataChecks++;
+      if(!before.isFile()||before.isSymbolicLink()||signature(before)!==expected||before.size>this.maxRecordBytes)return null;
+      fd=await fs.open(file,'r');if(signature(await fd.stat())!==expected)return null;
+      const b=Buffer.alloc(Math.min(1024,Math.max(1,max),before.size));let n=0;
+      while(n<b.length){const r=await fd.read(b,n,b.length-n,n);if(!r.bytesRead)break;n+=r.bytesRead;}
+      if(signature(await fd.stat())!==expected||signature(await fs.lstat(file))!==expected)return null;
+      return b.subarray(0,n).toString('utf8');
+    }catch{return null;}finally{await fd?.close();}
   }
   async listMetadata(category:string,limit=100,filterId?:(id:string)=>boolean):Promise<LocalRecordMetadata[]>{
     if(!NAME.test(category))throw new AgentError('INVALID_ARGUMENT','Invalid local store category.');
@@ -695,13 +775,18 @@ export class BoundedLocalStore {
       rows.sort(oldest);
       for(const row of rows){
         if(now-row.mtimeMs<60_000)continue;
-        if(now-row.mtimeMs>RECEIPT_TTL||rows.length-removed>keep||bytes>this.maxBytes){
+        if(now-row.mtimeMs>this.ttl||rows.length-removed>keep||bytes>this.maxBytes){
           await lease.mark();
           if(await this.removeEntry(row,lease.guard)){removed++;removedBytes+=row.bytes;bytes-=row.bytes;}
         }
       }
       return {scanned:entries.length+orphanTemps.length,kept:rows.length-removed,keptBytes:bytes,removed:removed+temps,removedBytes,removedOrphanTemps:temps,skippedUnowned:entries.length-rows.length};
     }));
+  }
+  private lastMaintenanceAt=0;
+  async maintainIfDue(category:string,keep:number,intervalMs=3_600_000){
+    if(Date.now()-this.lastMaintenanceAt<intervalMs||!await this.exists())return;
+    const result=await this.maintain(category,keep);this.lastMaintenanceAt=Date.now();return result;
   }
   async pruneExisting(){
     const st=await fs.lstat(this.root()).catch(e=>{if((e as NodeJS.ErrnoException).code==='ENOENT')return null;throw e;});
@@ -730,4 +815,11 @@ export const jobHistoryStore=new BoundedLocalStore('jobs',32*1024*1024,1024*1024
 export const callOutcomeStore=new BoundedLocalStore('call-outcomes',512*1024,4096,false,'call-outcomes');
 export const mutationReceiptStore=new BoundedLocalStore('mutation-receipts',1024*1024,4096,false,'mutation-receipts');
 export const jobSpillStore=new BoundedLocalStore('job-output',64*1024*1024,2*1024*1024,false,'job-output');
-export const operationalStores=[callOutcomeStore,mutationReceiptStore,jobSpillStore] as const;
+export const taskCheckpointStore=new BoundedLocalStore('task-checkpoints',4*1024*1024,512*1024,false,'task-checkpoints');
+export const workerCheckpointStore=new BoundedLocalStore('worker-plan-checkpoints',2*1024*1024,512*1024,false,'worker-plan-checkpoints');
+export const resultSpoolStore=new BoundedLocalStore('result-spool',64*1024*1024,720*1024,false,'result-spool');
+export const terminalJournalStore=new BoundedLocalStore('terminal-journal',8*1024*1024,1400*1024,false,'terminal-journal');
+export const appendReceiptStore=new BoundedLocalStore('append-receipts',1024*1024,4096,false,'append-receipts');
+export const encryptedStores=[resultSpoolStore,terminalJournalStore] as const;
+export const additionalRecoveryStores=[...encryptedStores,appendReceiptStore] as const;
+export const operationalStores=[callOutcomeStore,mutationReceiptStore,jobSpillStore,taskCheckpointStore,workerCheckpointStore] as const;

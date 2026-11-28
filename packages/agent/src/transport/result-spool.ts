@@ -1,30 +1,24 @@
-/**
- * Bounded encrypted disk spool for results that already finished locally.
- * This NEVER persists command arguments and NEVER re-executes a tool.
- * Files contain authenticated ciphertext and a non-secret operation UUID.
+/** Bounded encrypted results. Only completed results, never arguments or
+ * execution replay. Same authenticated v1 envelope and existing filenames.
  */
-import fs from 'node:fs/promises';
-import path from 'node:path';
 import {createHash,createCipheriv,createDecipheriv,randomBytes,hkdfSync} from 'node:crypto';
 import type {ToolResult} from 'brc-shared';
-import {homeDir} from './pairing.js';
+import {resultSpoolStore} from '../runtime/bounded-local-store.js';
 
 const ID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-const FILE=/^[0-9a-f]{64}\.json$/;
 const TTL=7*86_400_000,MAX_FILES=128,MAX_TOTAL=64*1024*1024;
 const MAX_PLAINTEXT=500*1024,MAX_DISK_FILE=720*1024;
 type Stored={version:1;id:string;createdAt:number;iv:string;tag:string;ciphertext:string};
 export type SpoolResult={tool:string;result:ToolResult};
 const sha=(s:string)=>createHash('sha256').update(s).digest('hex');
-const folder=()=>path.join(homeDir(),'result-spool');
-const destination=(id:string)=>path.join(folder(),sha(id)+'.json');
 const enabled=()=>process.env.BRC_DURABLE_AGENT_SPOOL!=='0';
 
 export class ResultSpool {
  private readonly key:Buffer;
- private lane:Promise<unknown>=Promise.resolve();
- private counts={saved:0,acked:0,failed:0,replayed:0,pruned:0};
- private lastPruned=0;
+ private counts={saved:0,acked:0,failed:0,replayed:0,pruned:0,probeHits:0,prefixReads:0,encodedReuses:0};
+ private index=new Map<string,{signature:string;id:string}>();
+ private indexRoot='';
+ private probe?:Promise<string[]>;
  constructor(deviceId:string,deviceToken:string,relayUrl:string){
   this.key=Buffer.from(hkdfSync('sha256',Buffer.from(deviceToken,'utf8'),
    Buffer.from('brc-local-agent-result-spool-v1'),
@@ -32,78 +26,48 @@ export class ResultSpool {
  }
  status(){return {enabled:enabled(),maxFiles:MAX_FILES,maxDiskBytes:MAX_TOTAL,
   maxResultBytes:MAX_PLAINTEXT,retentionDays:7,encryptedAtRest:true,
-  storesArguments:false,automaticExecutionRetry:false,...this.counts};}
- private serial<T>(f:()=>Promise<T>):Promise<T>{
-  const next=this.lane.catch(()=>{}).then(f);
-  this.lane=next.then(()=>{},()=>{});
-  return next;
- }
- private async safeDir(create=false):Promise<void>{
-  if(create)await fs.mkdir(folder(),{recursive:true,mode:0o700});
-  const stat=await fs.lstat(folder());
-  if(!stat.isDirectory()||stat.isSymbolicLink())throw new Error('UNSAFE_SPOOL_DIRECTORY');
- }
- private async entries():Promise<{name:string;mtime:number;bytes:number}[]>{
-  await this.safeDir();
-  const names=(await fs.readdir(folder())).filter(n=>FILE.test(n));
-  const rows=await Promise.all(names.map(async name=>{
-   try{const st=await fs.lstat(path.join(folder(),name));
-    return st.isFile()&&!st.isSymbolicLink()?{name,mtime:st.mtimeMs,bytes:st.size}:null;}
-   catch{return null;}
-  }));
-  return rows.filter((r):r is {name:string;mtime:number;bytes:number}=>!!r)
-   .sort((a,b)=>b.mtime-a.mtime);
- }
- private async prune():Promise<void>{
-  this.lastPruned=Date.now();
-  let entries:Awaited<ReturnType<ResultSpool['entries']>>;
-  try{entries=await this.entries();}catch{return;}
-  let retained=0,total=0;
-  for(const item of entries){
-   const expired=Date.now()-item.mtime>TTL;
-   if(expired||retained>=MAX_FILES||total+item.bytes>MAX_TOTAL){
-    await fs.unlink(path.join(folder(),item.name)).catch(()=>{});
-    this.counts.pruned++;
-   }else{retained++;total+=item.bytes;}
-  }
+  storesArguments:false,automaticExecutionRetry:false,probeEntries:this.index.size,
+  storage:resultSpoolStore.telemetry(),...this.counts};}
+ clearProbeCache(){this.index.clear();this.indexRoot='';}
+ private syncRoot(){const root=resultSpoolStore.root();if(root!==this.indexRoot){this.index.clear();this.indexRoot=root;}return root;}
+ private remember(hash:string,signature:string,id:string){
+  this.index.delete(hash);this.index.set(hash,{signature,id});
+  while(this.index.size>MAX_FILES)this.index.delete(this.index.keys().next().value!);
  }
  async save(id:string,tool:string,result:ToolResult):Promise<boolean>{
   if(!enabled()||!ID.test(id)||!tool||tool.length>80)return false;
-  let plain:Buffer;
-  try{plain=Buffer.from(JSON.stringify({tool,result}),'utf8');}
+  try{const json=JSON.stringify(result);if(typeof json!=='string')return false;return await this.publishEncoded(id,tool,json);}
   catch{this.counts.failed++;return false;}
-  if(plain.length>MAX_PLAINTEXT){this.counts.failed++;return false;}
-  return this.serial(async()=>{
-   const iv=randomBytes(12),cipher=createCipheriv('aes-256-gcm',this.key,iv);
+ }
+ /** Only the agent's bounded frame encoder supplies this JSON. No parse or
+  * second serialization of the result object is necessary. */
+ async saveEncoded(id:string,tool:string,resultJson:string):Promise<boolean>{
+  if(!enabled()||!ID.test(id)||!tool||tool.length>80)return false;
+  this.counts.encodedReuses++;
+  return this.publishEncoded(id,tool,resultJson);
+ }
+ private async publishEncoded(id:string,tool:string,resultJson:string):Promise<boolean>{
+  if(typeof resultJson!=='string'||resultJson.length>MAX_PLAINTEXT){this.counts.failed++;return false;}
+  try{
+   const plain=Buffer.from('{"tool":'+JSON.stringify(tool)+',"result":'+resultJson+'}','utf8');
+   if(plain.length>MAX_PLAINTEXT){this.counts.failed++;return false;}
+   const root=this.syncRoot(),hash=sha(id),iv=randomBytes(12),cipher=createCipheriv('aes-256-gcm',this.key,iv);
    cipher.setAAD(Buffer.from(id,'utf8'));
    const encrypted=Buffer.concat([cipher.update(plain),cipher.final()]);
    const value:Stored={version:1,id,createdAt:Date.now(),iv:iv.toString('base64url'),
     tag:cipher.getAuthTag().toString('base64url'),ciphertext:encrypted.toString('base64url')};
-   const body=Buffer.from(JSON.stringify(value),'utf8');
-   if(body.length>MAX_DISK_FILE){this.counts.failed++;return false;}
-   const dest=destination(id),temp=dest+'.'+process.pid+'.'+randomBytes(5).toString('hex')+'.tmp';
-   try{
-    await this.safeDir(true);
-    const handle=await fs.open(temp,'wx',0o600);
-    try{await handle.writeFile(body);await handle.sync();}
-    finally{await handle.close();}
-    await fs.rename(temp,dest);
-    // Directory sync is available on POSIX; Windows may decline it.
-    try{const dir=await fs.open(folder(),'r');try{await dir.sync();}finally{await dir.close();}}catch{}
-    this.counts.saved++;
-    await this.prune();
-    return true;
-   }catch{this.counts.failed++;return false;}
-   finally{await fs.unlink(temp).catch(()=>{});}
-  });
+   const published=await resultSpoolStore.put('envelope',hash,value,{keep:MAX_FILES});
+   if(root===this.syncRoot())this.remember(hash,published.metadata.signature,id);
+   this.counts.saved++;this.counts.pruned+=published.pruned;return true;
+  }catch{this.counts.failed++;return false;}
  }
  async get(id:string):Promise<SpoolResult|null>{
   if(!enabled()||!ID.test(id))return null;
   try{
-   await this.safeDir();
-   const dest=destination(id),st=await fs.lstat(dest);
-   if(!st.isFile()||st.isSymbolicLink()||st.size>MAX_DISK_FILE||st.size<90||Date.now()-st.mtimeMs>TTL)return null;
-   const value:Stored=JSON.parse(await fs.readFile(dest,'utf8'));
+   if(!await resultSpoolStore.exists())return null;
+   const snap=await resultSpoolStore.getSnapshot<Stored>('envelope',sha(id));
+   if(!snap||snap.metadata.bytes<90||Date.now()-snap.metadata.mtimeMs>TTL)return null;
+   const value=snap.value;
    if(value.version!==1||value.id!==id||typeof value.ciphertext!=='string')return null;
    const iv=Buffer.from(value.iv,'base64url'),tag=Buffer.from(value.tag,'base64url');
    if(iv.length!==12||tag.length!==16)return null;
@@ -117,36 +81,36 @@ export class ResultSpool {
   }catch{return null;}
  }
  async ids():Promise<string[]>{
-  if(!enabled())return [];
+  if(!enabled()){this.clearProbeCache();return [];}
+  if(this.probe)return this.probe;
+  const work=this.loadIds().finally(()=>{if(this.probe===work)this.probe=undefined;});
+  this.probe=work;return work;
+ }
+ private async loadIds():Promise<string[]>{
   try{
-   if(Date.now()-this.lastPruned>3_600_000)
-    await this.serial(()=>this.prune());
-   const rows=await this.entries(),ids:string[]=[];
-   for(const entry of rows){
-    if(Date.now()-entry.mtime>TTL||entry.bytes>MAX_DISK_FILE)continue;
-    try{
-     // The operation UUID is in the first 160 bytes of the JSON record.
-     // Read ONLY that small prefix instead of 500 KiB of ciphertext per file.
-     const handle=await fs.open(path.join(folder(),entry.name),'r');
-     const prefix=Buffer.alloc(160);
-     try{await handle.read(prefix,0,prefix.length,0);}finally{await handle.close();}
-     const found=/"id":"([0-9a-fA-F-]{36})"/.exec(prefix.toString('utf8'));
-     if(found&&ID.test(found[1])&&sha(found[1])+'.json'===entry.name)ids.push(found[1]);
-    }catch{}
+   this.syncRoot();
+   const rows=await resultSpoolStore.listAccountedMetadata('envelope',MAX_FILES),ids:string[]=[];
+   const seen=new Set(rows.map(row=>row.id));
+   for(const hash of this.index.keys())if(!seen.has(hash))this.index.delete(hash);
+   for(const row of rows){
+    if(Date.now()-row.mtimeMs>TTL||row.bytes>MAX_DISK_FILE)continue;
+    const hit=this.index.get(row.id);
+    if(hit?.signature===row.signature){ids.push(hit.id);this.counts.probeHits++;continue;}
+    this.index.delete(row.id);this.counts.prefixReads++;
+    const prefix=await resultSpoolStore.readPrefix('envelope',row.id,row.signature,160);
+    const found=prefix&&/"id":"([0-9a-fA-F-]{36})"/.exec(prefix);
+    if(found&&ID.test(found[1])&&sha(found[1])===row.id){
+      this.remember(row.id,row.signature,found[1]);ids.push(found[1]);
+    }
    }
    return ids;
   }catch{return [];}
  }
  async ack(id:string):Promise<boolean>{
   if(!ID.test(id))return false;
-  return this.serial(async()=>{
-   try{
-    await this.safeDir();
-    const dest=destination(id),st=await fs.lstat(dest);
-    if(!st.isFile()||st.isSymbolicLink())return false;
-    await fs.unlink(dest);this.counts.acked++;return true;
-   }catch{return false;}
-  });
+  try{const hash=sha(id),removed=await resultSpoolStore.remove('envelope',hash);
+   this.index.delete(hash);if(removed)this.counts.acked++;return removed;
+  }catch{return false;}
  }
  recordReplay(){this.counts.replayed++;}
 }

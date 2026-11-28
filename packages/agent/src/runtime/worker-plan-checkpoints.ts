@@ -6,20 +6,14 @@
  * original coordinator can explicitly authorize resumption/cancellation.
  * Restored plans must be reviewed and validated before any new work.
  */
-import fs from 'node:fs/promises';
 import path from 'node:path';
-import {randomBytes} from 'node:crypto';
-import {homeDir} from '../transport/pairing.js';
+import {workerCheckpointStore} from './bounded-local-store.js';
 import {enabledByDefault} from './feature-defaults.js';
 
 const MAX_FILE_BYTES=512*1024,MAX_PLANS=4,TTL_MS=7*24*60*60*1000;
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const HASH=/^[a-f0-9]{64}$/i;
-const dir=()=>path.join(homeDir(),'worker-plan-checkpoints');
-const file=(id:string)=>{
-  if(!UUID.test(id))throw new Error('Invalid worker plan ID');
-  return path.join(dir(),id+'.json');
-};
+
 export const workerPlanCheckpointsEnabled=()=>enabledByDefault('BRC_WORKER_PLAN_PERSIST');
 export interface WorkerPlanCheckpoint {
   version:1;id:string;root:string;goal:string;
@@ -65,61 +59,29 @@ function valid(v:unknown):v is WorkerPlanCheckpoint{
   &&Array.isArray(a.appliedHashes)&&a.appliedHashes.length<=512
   &&a.appliedHashes.every(pair=>Array.isArray(pair)&&pair.length===2&&str(pair[0],500)&&str(pair[1],64)&&HASH.test(pair[1]));
 }
-let lane:Promise<unknown>=Promise.resolve();
-const serial=<T>(fn:()=>Promise<T>):Promise<T>=>{
- const work=lane.catch(()=>{}).then(fn);lane=work.then(()=>{},()=>{});return work;
-};
-async function prune():Promise<void>{
- const names=(await fs.readdir(dir())).filter(n=>UUID.test(n.slice(0,-5))&&n.endsWith('.json'));
- const entries=(await Promise.all(names.map(async n=>{
-  try{const stat=await fs.lstat(path.join(dir(),n));return stat.isFile()?{name:n,mtime:stat.mtimeMs}:null;}
-  catch{return null;}
- }))).filter((e):e is {name:string;mtime:number}=>!!e).sort((a,b)=>b.mtime-a.mtime);
- for(const entry of entries.slice(MAX_PLANS)){
-  await fs.unlink(path.join(dir(),entry.name)).catch(()=>{});
- }
-}
 export async function saveWorkerPlanCheckpoint(value:WorkerPlanCheckpoint):Promise<boolean>{
  if(!workerPlanCheckpointsEnabled()||!valid(value))return false;
- const data=Buffer.from(JSON.stringify(value),'utf8');
- if(data.length>MAX_FILE_BYTES)return false;
- try{
-  return await serial(async()=>{
-   await fs.mkdir(dir(),{recursive:true,mode:0o700});
-   const dest=file(value.id),temp=dest+'.'+process.pid+'.'+randomBytes(4).toString('hex')+'.tmp';
-   try{
-    await fs.writeFile(temp,data,{flag:'wx',mode:0o600});
-    await fs.rename(temp,dest);
-    await prune();
-    return true;
-   }finally{await fs.unlink(temp).catch(()=>{});}
-  });
- }catch{return false;}
+ try{await workerCheckpointStore.put('checkpoint',value.id,value,{keep:MAX_PLANS,skipIdentical:value.state==='active'||value.state==='needs_review'});return true;}
+ catch{return false;}
 }
 export async function loadWorkerPlanCheckpoints():Promise<WorkerPlanCheckpoint[]>{
  if(!workerPlanCheckpointsEnabled())return [];
  try{
-  const names=(await fs.readdir(dir())).filter(n=>n.endsWith('.json')&&UUID.test(n.slice(0,-5)));
-  const found:(WorkerPlanCheckpoint|null)[]=await Promise.all(names.slice(0,48).map(async n=>{
-   try{
-    const pathname=path.join(dir(),n);
-    const stat=await fs.lstat(pathname);
-    if(!stat.isFile()||stat.size>MAX_FILE_BYTES||stat.size<40)return null;
-    const candidate:unknown=JSON.parse(await fs.readFile(pathname,'utf8'));
-    if(!valid(candidate)||n!==candidate.id+'.json'||Date.now()-candidate.touchedAt>TTL_MS)return null;
-    return candidate;
-   }catch{return null;}
-  }));
-  return found.filter((x):x is WorkerPlanCheckpoint=>x!==null)
-   .sort((a,b)=>b.touchedAt-a.touchedAt).slice(0,MAX_PLANS);
+  const rows=await workerCheckpointStore.listAccountedMetadata('checkpoint',48),found:WorkerPlanCheckpoint[]=[];
+  for(const row of rows){
+   try{const snap=await workerCheckpointStore.getSnapshot<WorkerPlanCheckpoint>('checkpoint',row.id);
+    if(snap&&valid(snap.value)&&snap.value.id===row.id&&Date.now()-snap.value.touchedAt<=TTL_MS)found.push(snap.value);}
+   catch{}
+  }
+  return found.sort((a,b)=>b.touchedAt-a.touchedAt).slice(0,MAX_PLANS);
  }catch{return [];}
 }
 export async function deleteWorkerPlanCheckpoint(id:string):Promise<void>{
- if(!workerPlanCheckpointsEnabled())return;
- try{await serial(()=>fs.unlink(file(id)).catch(()=>{}));}catch{}
+ if(!workerPlanCheckpointsEnabled()||!UUID.test(id))return;
+ try{await workerCheckpointStore.remove('checkpoint',id);}catch{}
 }
 export const workerPlanCheckpointStatus=()=>({
  enabled:workerPlanCheckpointsEnabled(),maxPlans:MAX_PLANS,maxFileBytes:MAX_FILE_BYTES,
- retentionDays:7,rawKeysStored:false,claimHashesStored:false,patchPayloadsStored:false,
+ storage:workerCheckpointStore.telemetry(),retentionDays:7,rawKeysStored:false,claimHashesStored:false,patchPayloadsStored:false,
  coordinatorKeyVerifierStored:true,automaticallyResumesWork:false
 });

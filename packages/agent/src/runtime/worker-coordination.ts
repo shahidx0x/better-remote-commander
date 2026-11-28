@@ -95,6 +95,7 @@ interface Plan {
     appliedHashes: Map<string, string>;
     receipts: Map<string, Record<string, unknown>>;
     receiptBytes: number;
+    receiptSizes:Map<string,number>;
     verification?: Verification;
     incrementalVerification?: {
         passed:boolean;
@@ -207,7 +208,7 @@ export class WorkerCoordinator {
                         tasks,state:'needs_review',createdAt:record.createdAt,
                         touchedAt:this.now(),busy:false,requiredChecks:[...record.requiredChecks],
                         baseline:new Map(record.baseline),appliedHashes:new Map(record.appliedHashes),
-                        receipts:new Map(),receiptBytes:0,verification:undefined,incrementalVerification:undefined,
+                        receipts:new Map(),receiptBytes:0,receiptSizes:new Map(),verification:undefined,incrementalVerification:undefined,
                         worktreeIsolation:{enabled:false,reason:'Restored plans never reuse old temporary worktrees; resume re-evaluates eligibility.',writerTaskIds:independentWriterIds(tasks)},
                         revision:record.revision+1,persisted:true,restored:true,resumeRequired:true
                     };
@@ -469,7 +470,7 @@ export class WorkerCoordinator {
             const coordinatorKey = secret();
             const p: Plan = { id: randomUUID(), root, goal: a.goal, mode: a.hostMode ?? 'single', maxWorkers: Math.min(10, Math.max(1, a.maxWorkers ?? 3)),
                 coordinatorHash: sha256(coordinatorKey), tasks, state: 'active', createdAt: this.now(), touchedAt: this.now(), busy: false,
-                requiredChecks, baseline: normalizedHashes(baseline.hashes), appliedHashes: new Map(), receipts: new Map(), receiptBytes: 0,
+                requiredChecks, baseline: normalizedHashes(baseline.hashes), appliedHashes: new Map(), receipts: new Map(), receiptBytes: 0,receiptSizes:new Map(),
                 verification:undefined,incrementalVerification:undefined,
                 worktreeIsolation:{enabled:worktreeAssessment.enabled,reason:worktreeAssessment.reason,
                     head:worktreeAssessment.head,writerTaskIds},revision: 1 };
@@ -544,7 +545,7 @@ export class WorkerCoordinator {
             p.baseline.clear();
             p.appliedHashes.clear();
             p.receipts.clear();
-            p.receiptBytes = 0;
+            p.receiptBytes = 0;p.receiptSizes.clear();
             for (const t of p.tasks.values()) {
                 t.claimHash = undefined;
                 t.submission = undefined;
@@ -758,13 +759,14 @@ export class WorkerCoordinator {
         let reserved = 0;
         try {
             const changes = await this.checkScope(p, t, a.changes);
-            const digest = sha256(JSON.stringify({ changes, summary: a.summary }));
+            const encodedChanges=JSON.stringify(changes);
+            const digest=sha256('{"changes":'+encodedChanges+',"summary":'+JSON.stringify(a.summary)+'}');
             if (t.state === 'submitted') {
                 if (t.submission?.id === a.submissionId && t.submission.digest === digest)
                     return { planId: p.id, taskId: t.id, submitted: true, replay: true, submissionId: a.submissionId, digest, filesWritten: 0 };
                 throw new AgentError('TASK_ALREADY_SUBMITTED', 'A different patch already exists. The coordinator must reset the task before revising it.');
             }
-            const bytes = Buffer.byteLength(JSON.stringify(changes)) + Buffer.byteLength(a.summary);
+            const bytes = Buffer.byteLength(encodedChanges) + Buffer.byteLength(a.summary);
             const planBytes = [...p.tasks.values()].reduce((n, task) => n + (task.submission?.bytes ?? 0), 0);
             const pendingTotal = [...this.pendingBytes.values()].reduce((n, x) => n + x, 0);
             if (planBytes + (this.pendingBytes.get(p.id) ?? 0) + bytes > WORKER_LIMITS.planPatchBytes || this.stats().patchBytes + pendingTotal + bytes > WORKER_LIMITS.totalPatchBytes)
@@ -901,7 +903,7 @@ export class WorkerCoordinator {
                     t.state='queued';t.generation++;t.note='Restored because the superseding integration wave was rolled back.';
                 }
                 for(const [key,receipt] of [...p.receipts.entries()])if(receipt.rollbackSnapshotId===a.rollback_id){
-                    p.receiptBytes-=Buffer.byteLength(JSON.stringify(receipt));p.receipts.delete(key);
+                    p.receiptBytes-=p.receiptSizes.get(key)??0;p.receiptSizes.delete(key);p.receipts.delete(key);
                 }
                 p.state='active';p.verification=undefined;p.incrementalVerification=undefined;
                 p.lastRollbackSnapshotId=a.rollback_id;p.revision++;
@@ -1021,11 +1023,12 @@ export class WorkerCoordinator {
                 autoCancelledObsoleteTaskIds:[...new Set(autoCancelled)],committed: true,
                 ...(rollbackSnapshotId?{rollbackSnapshotId}:{}),
                 changes: written, replay: false, persistent: false, note: 'Patches applied with a hash-guarded rollback snapshot when files changed. Obsolete superseded branches were cancelled. Never blindly resubmit an already committed integration.' };
+            p.receiptBytes-=p.receiptSizes.get(digest)??0;
             p.receipts.set(digest, receipt);
-            p.receiptBytes += Buffer.byteLength(JSON.stringify(receipt));
+            const receiptSize=Buffer.byteLength(JSON.stringify(receipt));p.receiptSizes.set(digest,receiptSize);p.receiptBytes+=receiptSize;
             while (p.receipts.size > WORKER_LIMITS.receipts) {
                 const first = p.receipts.entries().next().value!;
-                p.receiptBytes -= Buffer.byteLength(JSON.stringify(first[1]));
+                p.receiptBytes -= p.receiptSizes.get(first[0])??0;p.receiptSizes.delete(first[0]);
                 p.receipts.delete(first[0]);
             }
             if (a.runChecks) {

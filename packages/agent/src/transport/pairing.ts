@@ -20,6 +20,11 @@ function validatedCredentials(value: unknown): DeviceCredentials {
   }
   return { relayUrl: normalizeRelayUrl(c.relayUrl as string), deviceId: c.deviceId as string, deviceToken: c.deviceToken as string, name: c.name as string, pairedAt: c.pairedAt as string };
 }
+/** File identity only; no credentials are exposed through this revision. */
+export function pairingFileRevision():string|null{
+  try{const file=credFile(),st=lstatSync(file);if(!st.isFile()||st.isSymbolicLink()||st.size>32768)return null;
+    return [file,st.dev,st.ino,st.size,st.mtimeMs,st.ctimeMs,st.birthtimeMs].join(':');}catch{return null;}
+}
 export function loadCredentials(): DeviceCredentials | null {
   try { return validatedCredentials(JSON.parse(readFileSync(credFile(), 'utf8'))); }
   catch { return null; }
