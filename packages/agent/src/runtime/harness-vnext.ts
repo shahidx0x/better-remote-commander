@@ -404,6 +404,15 @@ export async function executeWithSafeRetry(
 }
 
 const snippetId=(name:string)=>hash(name.trim().toLowerCase()).slice(0,40);
+// Only pending same-ID operations are retained. Concurrent autosaves,
+// explicit saves and use-counter updates cannot overwrite each other.
+const snippetLanes=new Map<string,Promise<void>>();
+async function inSnippetLane<T>(id:string,fn:()=>Promise<T>):Promise<T>{
+  const prior=snippetLanes.get(id)??Promise.resolve();
+  const run=prior.catch(()=>{}).then(fn),tail=run.then(()=>{},()=>{});
+  snippetLanes.set(id,tail);
+  try{return await run;}finally{if(snippetLanes.get(id)===tail)snippetLanes.delete(id);}
+}
 function snippetTokens(value:string){
   return new Set(value.toLowerCase().split(/[^a-z0-9_]+/).filter(x=>x.length>1).slice(0,200));
 }
@@ -413,8 +422,9 @@ export async function saveSnippet(input:{
   const name=input.name.trim();
   if(name.length<2||name.length>100||input.source.length<1||input.source.length>50_000)
     throw new AgentError('INVALID_ARGUMENT','Snippet name must be 2-100 chars and source 1-50000 chars.');
-  const id=snippetId(name),now=Date.now();
-  const old=await harnessStateStore.get<SnippetRecord>('snippet',id);
+  const id=snippetId(name);
+  return inSnippetLane(id,async()=>{
+  const now=Date.now(),old=await harnessStateStore.get<SnippetRecord>('snippet',id);
   const record:SnippetRecord={
     version:VERSION,id,name,description:(input.description??'').slice(0,1000),
     tags:(input.tags??[]).filter(x=>typeof x==='string').map(x=>x.slice(0,80)).slice(0,20),
@@ -422,26 +432,37 @@ export async function saveSnippet(input:{
     uses:old?.uses??0,automatic:input.automatic===true,
     tools:(input.tools??[]).filter(x=>typeof x==='string').map(x=>x.slice(0,80)).slice(0,40),
   };
+  // Autosave is an optimization, not a new workflow. Never overwrite an
+  // explicitly saved snippet that happens to share the generated name.
+  if(record.automatic&&old&&!old.automatic)return {id,name:old.name,description:old.description,tags:old.tags,automatic:false,skipped:'manual-snippet-preserved'};
+  if(record.automatic&&old?.automatic&&old.source===record.source&&old.description===record.description&&
+      stable(old.tags)===stable(record.tags)&&stable(old.tools)===stable(record.tools)){
+    return {id,name:old.name,description:old.description,tags:old.tags,automatic:true};
+  }
   await harnessStateStore.put('snippet',id,record);
-  const all=await harnessStateStore.list<SnippetRecord>('snippet',MAX_SNIPPETS+40);
-  for(const extra of all.slice(MAX_SNIPPETS))await harnessStateStore.remove('snippet',extra.id);
+  await harnessStateStore.trimCategory('snippet',MAX_SNIPPETS);
   return {id,name:record.name,description:record.description,tags:record.tags,automatic:record.automatic};
+  });
 }
 export async function getSnippet(idOrName:string){
-  const id=/^[a-f0-9]{40}$/i.test(idOrName)?idOrName:snippetId(idOrName);
-  const record=await harnessStateStore.get<SnippetRecord>('snippet',id);
-  if(!record)return null;
-  record.uses++;record.usedAt=Date.now();
-  await harnessStateStore.put('snippet',id,record);
-  return record;
+  const id=/^[a-f0-9]{40}$/i.test(idOrName)?idOrName.toLowerCase():snippetId(idOrName);
+  return inSnippetLane(id,async()=>{
+    const record=await harnessStateStore.get<SnippetRecord>('snippet',id);
+    if(!record)return null;
+    record.uses++;record.usedAt=Date.now();
+    await harnessStateStore.put('snippet',id,record);
+    return record;
+  });
 }
-export async function searchSnippets(query:string,limit=10){
+export async function searchSnippets(query:string,limit=10,forWorkflow=false){
   const q=snippetTokens(query);
   const all=await harnessStateStore.list<SnippetRecord>('snippet',MAX_SNIPPETS);
-  return all.map(row=>{
+  const exact=query.trim().toLowerCase();
+  return all.filter(({value:r})=>!forWorkflow||!r.automatic||r.name.toLowerCase()===exact||r.id===exact).map(row=>{
     const r=row.value,hay=snippetTokens([r.name,r.description,...r.tags,...r.tools].join(' '));
     let score=0;for(const token of q)if(hay.has(token))score+=r.name.toLowerCase().includes(token)?5:2;
     if(!q.size)score=1;
+    if(r.name.toLowerCase()===exact||r.id===exact)score+=100;
     return {r,score};
   }).filter(x=>x.score>0).sort((a,b)=>b.score-a.score||b.r.usedAt-a.r.usedAt)
     .slice(0,Math.max(1,Math.min(25,limit))).map(({r,score})=>({
@@ -458,8 +479,20 @@ export async function autoSaveSuccessfulWorkflow(source:string,toolNames:string[
     tags:['automatic','code-mode'],source,automatic:true,tools:[...new Set(toolNames)],
   });
 }
+// Exact, parameterized, read-only templates. No fuzzy auto-selection, stored
+// results, historical absolute paths, or implicit execution of saved code.
+const BUILTIN_WORKFLOWS=[
+  {name:'brc:locate-code',description:'Find fresh task-relevant source, dependencies and candidate tests.',tools:['context_pack'],source:'if(typeof context.path!=="string"||typeof context.query!=="string"||!context.query.trim())throw new Error("Supply fresh context.path and context.query");return await tools.call("context_pack",{path:context.path,query:context.query,mode:"graded",...(typeof context.focus==="string"?{focus:context.focus}:{})});'},
+  {name:'brc:read-ranges',description:'Read and hash exact current source ranges in one call.',tools:['read_code_ranges'],source:'if(!Array.isArray(context.files)||!context.files.length)throw new Error("Supply fresh context.files with paths and ranges");return await tools.call("read_code_ranges",{files:context.files});'},
+  {name:'brc:active-jobs',description:'Inspect active job IDs before deciding whether to start more work.',tools:['list_jobs'],source:'return await tools.call("list_jobs",{status:"active",...(typeof context.group==="string"?{group:context.group}:{}),limit:50});'},
+  {name:'brc:review-diff',description:'Inspect current repository status and diff without writes.',tools:['git_status','git_diff'],source:'if(typeof context.path!=="string"||!context.path.trim())throw new Error("Supply fresh context.path");const a=await tools.call("git_status",{path:context.path});const b=await tools.call("git_diff",{path:context.path});return {status:a,diff:b};'},
+] as const;
 export async function selectSavedWorkflow(query:string){
-  const hits=await searchSnippets(query,3);
+  const builtIn=BUILTIN_WORKFLOWS.find(w=>w.name===query.trim().toLowerCase());
+  if(builtIn)return {id:builtIn.name,name:builtIn.name,description:builtIn.description,tags:['built-in','read-only'],source:builtIn.source,matchScore:100,builtIn:true};
+  const exact=await getSnippet(query.trim());
+  if(exact)return {...exact,matchScore:100};
+  const hits=await searchSnippets(query,3,true);
   if(!hits.length||hits[0].score<4)return null;
   if(hits[1]&&hits[1].score===hits[0].score)return null;
   const record=await getSnippet(hits[0].id);

@@ -68,8 +68,8 @@ import {heavyTaskPolicyStatus} from '../runtime/heavy-task-policy.js';
 import {workerRollbackStatus} from '../runtime/worker-rollbacks.js';
 import {projectPreflightStatus} from '../runtime/preflight-self-heal.js';
 import {taskParallelismStatus} from '../runtime/task-parallelism.js';
-import {recoveryCapsuleStatus} from '../runtime/recovery-capsule.js';
-import {verificationEvidenceStatus} from '../runtime/verification-evidence.js';
+import {recoveryCapsuleStatus,recoveryCheckpointPerformance} from '../runtime/recovery-capsule.js';
+import {verificationEvidenceStatus,verificationPerformanceStatus} from '../runtime/verification-evidence.js';
 import {mutationChainStatus} from '../runtime/mutation-chain.js';
 
 
@@ -286,7 +286,7 @@ export const CODING_TOOL_HANDLERS:Record<string,(args:Record<string,unknown>)=>P
     // A call's durable metadata is queried separately from the large live
     // diagnostics. This never replays an execution or returns old tool output.
     if(a.lookupCallId)return result({...await lookupCallOutcome(a.lookupCallId)});
-    if(a.performanceOnly)return result({performance:agentPerformanceStatus(),preflight:projectPreflightStatus(),storage:{harness:harnessStateStore.telemetry(),semantic:semanticCacheStore.telemetry()},sourcePageCache:sourcePageCacheStatus()});
+    if(a.performanceOnly)return result({performance:agentPerformanceStatus(),recovery:recoveryCheckpointPerformance(),verification:verificationPerformanceStatus(),preflight:projectPreflightStatus(),storage:{harness:harnessStateStore.telemetry(),semantic:semanticCacheStore.telemetry()},sourcePageCache:sourcePageCacheStatus()});
     return result({callOutcomes:callOutcomeStatus(),operations:operationStatus(),latency:activity.metrics(),executionKernel:executionKernelStatus(),loopGuard:repeatFailureGuard.status(),workerPlanCheckpoints:workerPlanCheckpointStatus(),commandEnvironment:commandEnvironmentStatus(),sourceObservations:sourceObservationStatus(),sourcePageCache:sourcePageCacheStatus(),performance:agentPerformanceStatus(),resultPresentation:resultPresentationStatus(),responseWire:resultFrameTelemetry(),resourceLanes:{cpu:commandCpuAdmission.status(),searchIo:searchIoAdmission.status(),pluginStartup:pluginStartupAdmission.status()},commandCpuBudget:commandCpuAdmission.status(),
     managedActivity:{terminalSessions:terminalManager.listActiveSessions().length,
       ripgrepProcesses:searchManager.getActiveSessionCount(),

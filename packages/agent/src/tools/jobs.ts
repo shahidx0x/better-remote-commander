@@ -968,15 +968,25 @@ export async function handleListJobs(args: unknown): Promise<ServerResult> {
     'Invalid list_jobs arguments: '+parsed.error.message.slice(0,700),
     'Use a valid status, group and a limit between 1 and 500.');
   const a = parsed.data;
-  await loadHistory();
+  // Old queued/running records become interrupted on restart; only the
+  // in-memory registry can contain live jobs. Avoid history I/O here.
+  if(a.status!=='active'&&a.status!=='running'&&a.status!=='queued')await loadHistory();
   let list = [...jobs.values()];
   if (a.group) list = list.filter((j) => j.group === a.group);
   if (a.status === 'active') list = list.filter((j) => !isFinished(j));
   else if (a.status === 'finished') list = list.filter(isFinished);
   else if (a.status) list = list.filter((j) => j.status === a.status);
   list.sort((x, y) => y.createdAt - x.createdAt);
-  if (!list.length) return text('No jobs.');
+  const liveOnly=a.status==='active'||a.status==='running'||a.status==='queued';
   const shown = list.slice(0, a.limit);
+  if(liveOnly){
+    const rows=shown.map(j=>({id:j.id,status:j.status,label:j.label?redactJobOutput(j.label).slice(0,120):undefined,
+      group:j.group?redactJobOutput(j.group).slice(0,60):undefined,currentStep:j.currentStep,steps:j.steps.length,createdAt:j.createdAt}));
+    return {...text(rows.length?rows.map(j=>j.id+' '+j.status+' '+(j.label??'')).join('\n'):'No active jobs.'),structuredContent:{
+      jobs:rows,total:list.length,hasMore:list.length>shown.length,liveOnly:true,
+      note:'Live job candidates only; labels do not establish command/input equivalence. Inspect IDs before starting another job. No jobs started, attached or replayed.'}};
+  }
+  if (!list.length) return text('No jobs.');
   return text(`${list.length} job(s)${list.length > shown.length ? `, showing ${shown.length}` : ''}:\n${shown.map((j) => `  ${headline(j)}`).join('\n')}`);
 }
 

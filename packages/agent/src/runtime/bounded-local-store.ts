@@ -199,6 +199,30 @@ export class BoundedLocalStore {
     }
     return out;
   }
+  /** Count-based retention never needs to read/parse record payloads.
+   * Serialize with publication and recheck file identity before deleting.
+   * Status-dependent retention (e.g. running fibers) still uses list().
+   */
+  async trimCategory(category:string,keep:number):Promise<number>{
+    if(!NAME.test(category)||!Number.isInteger(keep)||keep<1||keep>500)
+      throw new AgentError('INVALID_ARGUMENT','Invalid local store retention arguments.');
+    return this.serial(async()=>{
+      const root=await this.ensure(),prefix=category+'--';
+      const rows=await this.entries(root,prefix,id=>ID.test(id));
+      if(this.scanLimitHit||rows.length<=keep)return 0;
+      rows.sort((a,b)=>b.mtimeMs-a.mtimeMs||a.name.localeCompare(b.name));
+      let removed=0;
+      for(const entry of rows.slice(keep)){
+        try{
+          const current=await fs.lstat(entry.file);
+          if(!current.isFile()||current.isSymbolicLink()||current.size!==entry.bytes||current.mtimeMs!==entry.mtimeMs)continue;
+          await fs.unlink(entry.file);
+          removed++;this.removedRecords++;this.removedBytes+=entry.bytes;
+        }catch{}
+      }
+      return removed;
+    });
+  }
   async prune():Promise<{bytes:number;records:number;removed:number;removedBytes:number}>{
     return this.serial(()=>this.pruneLocked());
   }

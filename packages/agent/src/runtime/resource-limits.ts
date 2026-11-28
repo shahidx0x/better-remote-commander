@@ -15,7 +15,7 @@ import {clearSemanticHotIndex,semanticHotBytes} from './semantic-project-search.
 import {sweepOperationalRetention,operationalRetentionStatus} from './operational-retention.js';
 export const CONTEXT_CACHE_BUDGET = 128 * 1024 * 1024;
 let timer: NodeJS.Timeout | undefined, idleTimer: NodeJS.Timeout | undefined;
-let lastCheck = 0, evictions = 0, pressureEvictions=0, cleanupErrors = 0, activeCalls = 0;
+let lastCheck = 0, lastOpportunisticPrune=0, evictions = 0, pressureEvictions=0, cleanupErrors = 0, activeCalls = 0;
 const PRESSURE_RSS=320*1024*1024,LOW_FREE_BYTES=256*1024*1024;
 const inMemoryPressure=()=>process.memoryUsage().rss>PRESSURE_RSS || os.freemem()<LOW_FREE_BYTES;
 // Keep a short-lived working set for fast repeated edits/navigation. Release
@@ -71,10 +71,16 @@ export function reclaimCaches(now = Date.now(), force = false) {
     if (!force && now - lastCheck < 1000)
         return;
     lastCheck = now;
-    evictions += codeGraph.pruneIdle(now) + projectIndex.pruneIdle(now) + pruneCodeCache(now) + sharedProjectManifest.pruneIdle(now);
-    pruneHarnessSessions(now);
-    workerCoordinator.prune(now);
-    semanticTsManager.releaseIdle(now);
+    // Defer opportunistic expiry sweeps while tools are active, but keep
+    // budget/pressure enforcement below on every normal one-second check.
+    // Continuous workloads still sweep periodically; force always sweeps.
+    if(force||activeCalls===0||now-lastOpportunisticPrune>=15000){
+        lastOpportunisticPrune=now;
+        evictions += codeGraph.pruneIdle(now) + projectIndex.pruneIdle(now) + pruneCodeCache(now) + sharedProjectManifest.pruneIdle(now);
+        pruneHarnessSessions(now);
+        workerCoordinator.prune(now);
+        semanticTsManager.releaseIdle(now);
+    }
     if (cacheStatus().estimatedRetainedContextBytes > CONTEXT_CACHE_BUDGET) {
         evictions += codeGraph.pruneIdle(now, true) + projectIndex.pruneIdle(now, true) + pruneCodeCache(now, true) + sharedProjectManifest.pruneIdle(now,true);
         clearSourcePageCache();clearSemanticHotIndex();

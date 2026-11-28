@@ -42,7 +42,7 @@ import {SourceObservationLedger} from './stale-source-guard.js';
 import {measureAsync,recordDuration} from './agent-performance.js';
 import {checkpointRecoveryCapsule,latestRecoveryCapsule,type RecoveryStatus} from './recovery-capsule.js';
 import {adaptiveToolBudget,projectAdaptiveToolResult,adaptiveFinalText,compactStructured} from './adaptive-result-budget.js';
-import {getVerificationEvidence,isTrackedMutation,isVerificationOperation} from './verification-evidence.js';
+import {getVerificationEvidence,isTrackedMutation,completedVerification} from './verification-evidence.js';
 import {SpecialistRoutingPolicy,specialistPolicyStatus} from './specialist-policy.js';
 import {codeModeHelp} from './code-mode-help.js';
 import {compactReadStepReport} from './context-reuse.js';
@@ -78,7 +78,7 @@ export const CODE_MODE_ALLOWED_TOOLS=new Set([
   'write_file','edit_block','edit_files','apply_patch','create_directory','move_file','delete_file',
   'run_command','discover_checks','run_project_checks',
   'worker_tasks','worker_patch','worker_integrate',
-  'spawn_job','get_job','wait_jobs','cancel_job','run_parallel',
+  'spawn_job','get_job','list_jobs','wait_jobs','cancel_job','run_parallel',
   'start_process','read_process_output','interact_with_process','list_sessions',
   'git_status','git_diff','git_log',
   'list_plugin_tools','call_plugin_tool','agent_status',
@@ -213,7 +213,7 @@ const CODE_MODE_VIRTUAL_TOOLS:ToolDefinition[]=[
 
 const PARALLEL_SAFE_STATEFUL_DENY=new Set([
   'get_more_search_results','stop_search','list_searches',
-  'spawn_job','wait_jobs','cancel_job','run_parallel','read_process_output','list_sessions','agent_status',
+  'spawn_job','list_jobs','wait_jobs','cancel_job','run_parallel','read_process_output','list_sessions','agent_status',
 ]);
 const MAX_TOOL_TEXT=36_000;
 const MAX_TOOL_RESPONSE=65_000;
@@ -431,7 +431,8 @@ export async function executeCodeMode(
   const verificationSummary=()=>[...verificationResults.values()].map(v=>({
     project:v.project,state:v.state,...('evidenceId' in v&&v.evidenceId?{evidenceId:v.evidenceId}:{}),
     ...('verifiedAt' in v&&v.verifiedAt?{verifiedAt:v.verifiedAt}:{}),
-    ...('changedSinceVerification' in v?{changedSinceVerification:v.changedSinceVerification}:{}),
+    ...('changedSinceVerification' in v&&v.hashCheck!=='deferred-stale'?{changedSinceVerification:v.changedSinceVerification}:{}),
+    ...('hashCheck' in v?{hashCheck:v.hashCheck}:{}),
   }));
   const checkpointRecovery=async(status:RecoveryStatus,activeMutation?:{index:number;tool:string;code?:string})=>{
     const lastSafe=[...steps].reverse().find(s=>s.outcome==='ok'||s.outcome==='pending');
@@ -630,8 +631,17 @@ export async function executeCodeMode(
         else await sourceLedger.refreshMutation(name,lifecycle.args);
         const rollbackId=meta.rollbackSnapshotId;
         if(typeof rollbackId==='string')rollbackSnapshotIds.add(rollbackId);
-        if(projectKey&&(isTrackedMutation(name,lifecycle.args)||isVerificationOperation(name,lifecycle.args)))
-          verificationResults.set(projectKey,await getVerificationEvidence(projectKey));
+        if(projectKey&&((isTrackedMutation(name,lifecycle.args)&&meta.dryRun!==true)||completedVerification(name,lifecycle.args,meta))){
+          // Use the native dispatcher's just-captured evidence for this same
+          // operation, not a persistent cache. Explicit later evidence reads
+          // always validate current file hashes again.
+          const evidence=(response._meta as Record<string,unknown>|undefined)?.verificationEvidence as Awaited<ReturnType<typeof getVerificationEvidence>>|undefined;
+          const sameProject=evidence?.project&&(process.platform==='win32'?evidence.project.toLowerCase()===projectKey.toLowerCase():evidence.project===projectKey);
+          if(sameProject&&evidence&&(evidence.state==='unverified'||('hashCheck' in evidence&&
+              (evidence.hashCheck==='captured'||evidence.hashCheck==='deferred-stale'))))
+            verificationResults.set(projectKey,evidence);
+          else verificationResults.set(projectKey,await getVerificationEvidence(projectKey));
+        }
       }
       const pending=meta.pending===true;
       const error=meta.error as {code?:unknown;message?:unknown}|undefined;
@@ -944,7 +954,7 @@ export async function executeCodeMode(
       if(!match)return {ok:true,value:{found:false}};
       await trace.event('workflow_auto_match',{detail:{id:match.id,name:match.name,score:match.matchScore}});
       return {ok:true,value:{found:true,id:match.id,name:match.name,score:match.matchScore,
-        description:match.description,tags:match.tags,source:match.source}};
+        description:match.description,tags:match.tags,source:match.source,...('builtIn' in match?{builtIn:true,requiresFreshInputs:true}:{})}};
     }
     if(request.type==='roundtrip'){
       const a=request.args&&typeof request.args==='object'&&!Array.isArray(request.args)
@@ -1411,7 +1421,7 @@ export async function executeCodeMode(
               automaticRetry:{enabled:true,safeReadOnlyOnly:true,maxAttempts:3},
             },
           };
-          if(!failedSteps.length)
+          if(!failedSteps.length&&!pending)
             void autoSaveSuccessfulWorkflow(input.source,steps.map(s=>s.tool)).catch(()=>undefined);
           finishPersisted('completed',out,{status,result:outputTruncated?'[truncated]':resultValue});
         }

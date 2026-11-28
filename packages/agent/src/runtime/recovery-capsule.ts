@@ -4,7 +4,8 @@
 import path from 'node:path';
 import {harnessStateStore} from './bounded-local-store.js';
 
-const VERSION=1,TTL=24*60*60_000,MAX=64;
+const VERSION=1,TTL=24*60*60_000,MAX=64,HEARTBEAT_MS=5000;
+let skippedIdentical=0;
 export type RecoveryStatus='running'|'pending'|'failed'|'cancelled'|'uncertain'|'completed';
 export interface RecoveryCapsule{
  version:1;id:string;workflowId:string;executionId:string;status:RecoveryStatus;
@@ -21,9 +22,15 @@ export async function checkpointRecoveryCapsule(input:Omit<RecoveryCapsule,'vers
    projects:[...new Set(input.projects.map(norm))].slice(0,8),
    touchedPaths:[...new Set(input.touchedPaths)].slice(-32),pendingJobs:[...new Set(input.pendingJobs)].slice(-16),
    rollbackSnapshotIds:[...new Set(input.rollbackSnapshotIds)].slice(-8),verification:input.verification.slice(0,8)};
+ // Never skip uncertain mutation markers, pending jobs or terminal states.
+ // A short heartbeat keeps an unchanged ordinary running checkpoint alive.
+ const same=(r:RecoveryCapsule)=>JSON.stringify({...r,createdAt:0,updatedAt:0});
+ if(old?.version===VERSION&&row.status==='running'&&!row.uncertainMutation&&!row.pendingJobs.length&&
+   now-old.updatedAt<HEARTBEAT_MS&&same(old)===same(row)){
+   skippedIdentical++;return old;
+ }
  await harnessStateStore.put('recovery',row.id,row);
- const rows=await harnessStateStore.list<RecoveryCapsule>('recovery',MAX+20);
- for(const extra of rows.slice(MAX))await harnessStateStore.remove('recovery',extra.id);
+ await harnessStateStore.trimCategory('recovery',MAX);
  return row;
 }
 export async function latestRecoveryCapsule(project:string,excludeId?:string){
@@ -39,9 +46,10 @@ export async function latestRecoveryCapsule(project:string,excludeId?:string){
     row.pendingJobs.length?'Resume/query existing pending jobs; do not start duplicates.':
     'Resume from the last safe step only after checking current project state.'};
 }
+export function recoveryCheckpointPerformance(){return {skippedIdentical,heartbeatMs:HEARTBEAT_MS};}
 export async function recoveryCapsuleStatus(){
  const rows=await harnessStateStore.list<RecoveryCapsule>('recovery',12),now=Date.now();
- return {ttlMs:TTL,max:MAX,recent:rows.map(x=>({id:x.value.id,status:x.value.status,updatedAt:x.value.updatedAt,
+ return {ttlMs:TTL,max:MAX,skippedIdentical,heartbeatMs:HEARTBEAT_MS,recent:rows.map(x=>({id:x.value.id,status:x.value.status,updatedAt:x.value.updatedAt,
    actionable:x.value.status!=='completed'&&now-x.value.updatedAt<TTL,projects:x.value.projects.length,
    pendingJobs:x.value.pendingJobs.length,rollbackSnapshots:x.value.rollbackSnapshotIds.length})),
    policy:'Metadata-only recovery context. Never automatically replays a mutation or creates a task plan.'};

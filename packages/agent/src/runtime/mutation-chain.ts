@@ -52,8 +52,7 @@ export async function recordMutationChain(input:{
   ...(rollbackSnapshotId?{rollbackSnapshotId}:{})
  };
  await store.put('chain',record.id,record);
- const all=await store.list<MutationChainRecord>('chain',MAX+32);
- for(const extra of all.slice(MAX))await store.remove('chain',extra.id);
+ await store.trimCategory('chain',MAX);
  return record;
 }
 export async function linkMutationChainVerification(project:string,evidenceId:string){

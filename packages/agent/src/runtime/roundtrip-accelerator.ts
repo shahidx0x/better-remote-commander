@@ -95,8 +95,7 @@ export async function openProjectSession(input:{name?:string;root?:string;state?
     recentTools:[],recentPaths:[],jobIds:[],terminalSessionIds:[],
   };
   await harnessStateStore.put('session',id,record);
-  const rows=await harnessStateStore.list<ProjectSessionRecord>('session',MAX_PROJECT_SESSIONS+20);
-  for(const extra of rows.slice(MAX_PROJECT_SESSIONS))await harnessStateStore.remove('session',extra.id);
+  await harnessStateStore.trimCategory('session',MAX_PROJECT_SESSIONS);
   return record;
 }
 export async function getProjectSession(idOrName:string){
@@ -141,6 +140,8 @@ export async function observeProjectSessionBatch(
 ){
   const record=await harnessStateStore.get<ProjectSessionRecord>('session',id);
   if(!record)return null;
+  const observations=()=>JSON.stringify([record.recentTools,record.recentPaths,record.jobIds,record.terminalSessionIds]);
+  const before=observations();
   for(const event of events.slice(-64)){
     record.recentTools=uniqueRecent(record.recentTools,event.tool);
     for(const p of candidatePaths(event.args))record.recentPaths=uniqueRecent(record.recentPaths,p);
@@ -148,7 +149,11 @@ export async function observeProjectSessionBatch(
     if(typeof meta.jobId==='string')record.jobIds=uniqueRecent(record.jobIds,meta.jobId);
     if(typeof meta.sessionId==='string')record.terminalSessionIds=uniqueRecent(record.terminalSessionIds,meta.sessionId);
   }
-  record.lastUsedAt=Date.now();record.updatedAt=Date.now();
+  const now=Date.now();
+  // Identical recent metadata does not justify another full record write.
+  // Explicit state changes still persist immediately; refresh the heartbeat.
+  if(observations()===before&&now-record.lastUsedAt<5000)return record;
+  record.lastUsedAt=now;record.updatedAt=now;
   await harnessStateStore.put('session',record.id,record);
   return record;
 }
@@ -288,8 +293,7 @@ export async function saveResourceAlias(input:{
     metadata:sanitize(input.metadata??{}) as Record<string,unknown>,createdAt:old?.createdAt??now,updatedAt:now,
   };
   await harnessStateStore.put('alias',id,record);
-  const rows=await harnessStateStore.list<ResourceAliasRecord>('alias',MAX_ALIASES+20);
-  for(const extra of rows.slice(MAX_ALIASES))await harnessStateStore.remove('alias',extra.id);
+  await harnessStateStore.trimCategory('alias',MAX_ALIASES);
   return record;
 }
 export async function getResourceAlias(kind:ResourceKind,name:string){

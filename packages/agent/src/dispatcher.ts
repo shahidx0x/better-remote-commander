@@ -47,7 +47,7 @@ import {invalidateSemanticProject} from './runtime/semantic-project-search.js';
 import {inferProjectAffinity} from './runtime/project-affinity.js';
 import {runProjectPreflight} from './runtime/preflight-self-heal.js';
 import {classifyHeavyCodeModeTask} from './runtime/heavy-task-policy.js';
-import {isTrackedMutation,isVerificationOperation,recordProjectMutation,recordProjectVerification,
+import {isTrackedMutation,recordProjectMutation,recordProjectVerification,completedVerification,
   getVerificationEvidence} from './runtime/verification-evidence.js';
 import {recordMutationChain,linkMutationChainVerification} from './runtime/mutation-chain.js';
 
@@ -388,11 +388,11 @@ export async function callTool(name: string, args: Args): Promise<ToolResult> {
     try{
       const outcome=classifyExecution(out,kind);
       let evidence;
-      if(isTrackedMutation(name,args)&&(!out.isError||outcome==='uncertain'))
+      if(isTrackedMutation(name,args)&&out.structuredContent?.dryRun!==true&&(!out.isError||outcome==='uncertain'))
         evidence=await recordProjectMutation(projectAffinity,name,args,out.structuredContent as Record<string,unknown>|undefined);
-      else if(isVerificationOperation(name,args)&&!out.isError){
+      else if(!out.isError&&completedVerification(name,args,out.structuredContent)){
         evidence=await recordProjectVerification(projectAffinity,name,true);
-        if(evidence.evidenceId)await linkMutationChainVerification(projectAffinity,evidence.evidenceId);
+        if(evidence.state==='current'&&evidence.evidenceId)await linkMutationChainVerification(projectAffinity,evidence.evidenceId);
       }
       let chain;
       if(kind!=='read'&&(out._meta as Record<string,unknown>|undefined)?.mutationReceipt)

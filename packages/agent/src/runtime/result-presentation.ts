@@ -11,10 +11,10 @@ export const resultPresentationStatus=()=>({
  structuredContentPreserved:true,deduplication:resultDeduplicationStatus(),
  compatibility:'compact mode is the default and preserves structuredContent; set BRC_RESULT_TEXT_MODE=legacy for text-only clients.'
 });
-export function renderResultText(data:Record<string,unknown>):string{
+export function renderResultText(data:Record<string,unknown>,serialized?:string):string{
  if(resultPresentationMode()!=='compact')return JSON.stringify(data,null,2);
  if(data.notModified===true&&typeof data.receipt==='string')return 'NOT MODIFIED | Reuse previous receipt; omit ifNoneMatch for full context.';
- const encoded=JSON.stringify(data);
+ const encoded=serialized??JSON.stringify(data);
  if(encoded.length<=THRESHOLD)return JSON.stringify(data,null,2);
  const keys=Object.keys(data).slice(0,16).map(k=>k.slice(0,42));
  const error=data.error as {code?:unknown;message?:unknown}|undefined;
@@ -59,7 +59,7 @@ export function compactDuplicatedToolText<T extends ToolResult>(out:T):T{
   }catch{return out;}
  }
  if(!same)return out;
- const view=renderResultText(out.structuredContent);
+ const view=renderResultText(out.structuredContent,compact);
  if(view.length>=original.length)return out;
  dedupeStats.rewritten++;
  dedupeStats.avoidedTextChars+=original.length-view.length;
