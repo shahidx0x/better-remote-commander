@@ -10,8 +10,10 @@ import { isTermuxRuntime } from '../runtime/platform-capabilities.js';
 import {lightweightConcurrencyLimit} from '../runtime/parallel-capacity.js';
 import {systemPressureStatus} from '../runtime/system-pressure.js';
 import {inputByteAdmission,controlByteAdmission} from '../runtime/memory-admission.js';
-import { boundedAgentFrame,recordResultFrameQueued,prepareDurableResultFrame } from './result-budget.js';
+import { boundedAgentFrame,recordResultFrameQueued,prepareEncodedResultFrame } from './result-budget.js';
 import { connectionHealth } from './connection-health.js';
+import {governResultJson,governedInputArgs} from '../runtime/context-governor.js';
+import {clearContextPreviews} from '../runtime/context-preview.js';
 import { ResultSpool } from './result-spool.js';
 import {beginCallOutcome,settleCallOutcome,lookupCallOutcome,acknowledgeCallOutcome,type CallOutcomeRecord} from '../runtime/call-outcomes.js';
 export interface WsClientOptions {
@@ -62,7 +64,7 @@ export class WsClient {
  start():void{if(this.ws)return;this.stopped=false;this.welcomed=false;this.plugins.start();this.connect();}
  /** O(1) live console status; no heartbeat poll or network request. */
  status(){return {online:this.welcomed && this.ws?.readyState===WebSocket.OPEN,connecting:!!this.ws&&this.ws.readyState===WebSocket.CONNECTING,inFlight:this.callsInFlight,health:connectionHealth.snapshot(),resultSpool:this.spool.status(),replayPending:this.replayPending.size,replaySkipped:this.replaySkipped};}
- stop():void{this.stopped=true;this.welcomed=false;this.plugins.stop();clearTimeout(this.pongTimer);clearTimeout(this.reconnectTimer);clearInterval(this.probeTimer);this.replayPending.clear();this.spool.clearProbeCache();this.scheduler.cancelAll('Agent stopping.');this.codeModeCalls.cancelAll('Agent stopping.');const ws=this.ws;this.ws=null;ws?.close(1000,'agent stopped');}
+ stop():void{clearContextPreviews();this.stopped=true;this.welcomed=false;this.plugins.stop();clearTimeout(this.pongTimer);clearTimeout(this.reconnectTimer);clearInterval(this.probeTimer);this.replayPending.clear();this.spool.clearProbeCache();this.scheduler.cancelAll('Agent stopping.');this.codeModeCalls.cancelAll('Agent stopping.');const ws=this.ws;this.ws=null;ws?.close(1000,'agent stopped');}
  /** Pause only when idle: opening settings never cancels an in-flight tool call. */
  pauseForSettings():boolean{if(this.callsInFlight>0)return false;this.settingsPaused=true;return true;}
  resumeAfterSettings():void{this.settingsPaused=false;}
@@ -157,7 +159,7 @@ export class WsClient {
      return withCallContext({id:msg.id,client:msg.client??null,remote:true,signal,deadline},async()=>{
        if(maybeMutation)receipt=await beginCallOutcome(msg.id,msg.tool);
        if(signal?.aborted)throw signal.reason??new AgentError('CANCELLED','Remote call cancelled before execution.');
-       return await this.opts.callTool(msg.tool,msg.args) as ToolResult;
+       return await this.opts.callTool(msg.tool,governedInputArgs(msg.tool,msg.args)) as ToolResult;
      });
    };
    out=['agent_status','cancel_operation','stop_search','force_terminate'].includes(msg.tool)?await run():
@@ -167,11 +169,17 @@ export class WsClient {
   // Await settlement before the socket send: disconnect between these
   // steps must still permit lookup after reconnect or an agent restart.
   if(receipt)await settleCallOutcome(receipt,out,performance.now()-executionStarted);
+  // A local policy/config change invalidates retained delivery previews.
+  if(msg.tool==='set_config_value')clearContextPreviews();
   out={...out,_meta:{...out._meta,agentQueueMs:Math.max(0,Math.round(executionStarted-received)),agentTotalMs:Math.round(performance.now()-received)}};
   // Freeze a bounded, encrypted result before transmitting it. An agent or
   // relay restart can then resend the RESULT without executing the tool again.
-  const prepared=msg.durable===true?prepareDurableResultFrame(msg.id,out):undefined;
-  if(prepared)await this.spool.saveEncoded(msg.id,msg.tool,prepared.resultJson);
+  // Only the outer delivered result is governed. Full outcomes have already
+  // settled; nested tools and QuickJS input retain their existing contracts.
+  let resultJson:string|undefined;
+  try{resultJson=governResultJson(msg.tool,msg.args,out);}catch{try{resultJson=JSON.stringify(out);}catch{/* hard frame fallback */}}
+  const prepared=prepareEncodedResultFrame(msg.id,resultJson);
+  if(msg.durable===true)await this.spool.saveEncoded(msg.id,msg.tool,prepared.resultJson);
   // Never route an old connection's result onto a new connection.
   if(this.ws===ws)this.send({type:'result',id:msg.id,result:out},ws,prepared);
   else connectionHealth.record('result_dropped','STALE_CONNECTION',this.callsInFlight);

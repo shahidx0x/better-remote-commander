@@ -7,6 +7,7 @@ import path from 'node:path';
 import {AgentError} from './errors.js';
 import {harnessStateStore} from './bounded-local-store.js';
 import {rootPath} from './workspace.js';
+import {getContextPreview,dropContextPreview} from './context-preview.js';
 
 const VERSION=1;
 const MAX_PROJECT_STATE_BYTES=96*1024;
@@ -221,13 +222,14 @@ function boundedInt(value:number|undefined,fallback:number,min:number,max:number
   return Math.max(min,Math.min(max,typeof value==='number'&&Number.isFinite(value)?Math.trunc(value):fallback));
 }
 export async function readResultHandle(input:{id:string;offset?:number;length?:number;query?:string;limit?:number;contextBefore?:number;contextAfter?:number;caseSensitive?:boolean;peek?:boolean}){
-  const record=await harnessStateStore.get<ResultHandleRecord>('result',input.id);
+  const volatileRecord=input.id.startsWith('ctx-')?getContextPreview(input.id):null;
+  const record=input.id.startsWith('ctx-')?volatileRecord:await harnessStateStore.get<ResultHandleRecord>('result',input.id);
   if(!record)throw new AgentError('RESULT_HANDLE_NOT_FOUND','Local result handle was evicted or does not exist.');
   // get() already refreshes the on-disk mtime. A read must never reserialize,
   // rewrite and prune the complete store or resurrect a concurrently dropped handle.
-  const length=boundedInt(input.length,12_000,200,MAX_RESULT_READ);
+  const length=boundedInt(input.length,input.id.startsWith('ctx-')?4000:12_000,200,MAX_RESULT_READ);
   const offset=boundedInt(input.offset,0,0,record.text.length);
-  const base={id:record.id,label:record.label,bytes:record.bytes,originalBytes:record.originalBytes,partial:record.partial};
+  const base={id:record.id,label:record.label,bytes:record.bytes,originalBytes:record.originalBytes,partial:record.partial,...(volatileRecord?{volatile:true,redacted:volatileRecord.redacted,expiresAt:volatileRecord.expiresAt}: {})};
   if(input.peek){
     if(input.query?.trim())throw new AgentError('INVALID_ARGUMENT','Choose peek or search, not both.');
     const headLength=Math.min(record.text.length,Math.ceil(length/2));
@@ -266,6 +268,7 @@ export async function readResultHandle(input:{id:string;offset?:number;length?:n
   return {...base,offset,nextOffset,hasMore:nextOffset<record.text.length,text};
 }
 export async function dropResultHandle(id:string){
+  if(id.startsWith('ctx-'))return dropContextPreview(id);
   await harnessStateStore.remove('result',id);return {id,removed:true};
 }
 

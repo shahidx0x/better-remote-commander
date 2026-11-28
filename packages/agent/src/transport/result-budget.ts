@@ -47,6 +47,15 @@ function oversizedResultFrame(id:string,maxBytes:number){
   const encoded='{"type":"result","id":'+JSON.stringify(id)+',"result":'+resultJson+'}';
   return {encoded,replaced:true,resultJson,bytes:Buffer.byteLength(encoded,'utf8')};
 }
+/** Reuse a JSON snapshot already serialized by the context governor. */
+export function prepareEncodedResultFrame(id:string,resultJson:string|undefined,maxBytes=maxResultFrameBytes()){
+ if(typeof resultJson==='string'&&resultJson[0]==='{'){
+  const encoded='{"type":"result","id":'+JSON.stringify(id)+',"result":'+resultJson+'}';
+  const bytes=Buffer.byteLength(encoded,'utf8');
+  if(bytes<=maxBytes)return {encoded,replaced:false,resultJson,bytes};
+ }
+ return oversizedResultFrame(id,maxBytes);
+}
 /** Serialize the result once for both encrypted storage and its exact wire
  * envelope. Oversized results retain the existing recovery error semantics. */
 let durablePrepared=0,durableReplaced=0;

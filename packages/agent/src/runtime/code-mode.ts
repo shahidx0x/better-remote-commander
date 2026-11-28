@@ -32,6 +32,8 @@ import {codeModeScheduler,type CodeModeLease} from './code-mode-scheduler.js';
 import {inferProjectAffinity} from './project-affinity.js';
 import {readOnlyCoalescer} from './read-only-coalescer.js';
 import {validatePath} from '../core/tools/filesystem.js';
+import {textFile,sensitive} from './workspace.js';
+import {withSourceBufferScope} from './memory-admission.js';
 import {circuitBreakers} from './circuit-breakers.js';
 import {classifyHeavyCodeModeTask,heavyTaskPolicyStatus} from './heavy-task-policy.js';
 import {systemPressureStatus} from './system-pressure.js';
@@ -219,6 +221,13 @@ const PARALLEL_SAFE_STATEFUL_DENY=new Set([
 const MAX_TOOL_TEXT=36_000;
 const MAX_TOOL_RESPONSE=65_000;
 const MAX_FINAL_RESPONSE=48_000;
+const MAX_FILE_SCRIPT_BYTES=256*1024;
+/** Strip only a complete single JavaScript Markdown fence. No speculative
+ * syntax fixes, command translation or execution of prose. */
+export function normalizeCodeModeSource(source:string){
+ const m=/^\s*```(?:javascript|js)\s*\r?\n([\s\S]*?)\r?\n```\s*$/i.exec(source);
+ return m&&!/^\s*```/m.test(m[1])?m[1]:source;
+}
 const MAX_TOOL_DISCOVERY=24;
 const MAX_SOURCE_OUTPUT=18_000;
 
@@ -347,6 +356,7 @@ export async function executeCodeMode(
   executor:Executor,outerSignal?:AbortSignal,
 ):Promise<ToolResult>{
   if(outerSignal?.aborted)return blocked('CODE_MODE_CANCELLED','The caller cancelled the workflow before it started.');
+  input={...input,source:normalizeCodeModeSource(input.source)};
   const parent=getCallContext();
   const workflowId=randomUUID();
   let schedulerLease:CodeModeLease;
@@ -367,6 +377,7 @@ export async function executeCodeMode(
   let closed=false;
   let calls=0;
   let discoveries=0;
+  let scriptLoads=0;
   let parallelBatchCount=0;
   let lastParallelPlan:{capacity:number;submitted:number;requested:number;batchLimit:number;pressure:string}|undefined;
   const parallelFeedback=()=>lastParallelPlan?{
@@ -971,6 +982,28 @@ export async function executeCodeMode(
       const a=request.args&&typeof request.args==='object'&&!Array.isArray(request.args)
         ?request.args as Record<string,unknown>:{};
       try{
+        if(request.name==='script_load'){
+          // This reads explicitly requested, hash-pinned JavaScript only.
+          // The returned source is evaluated in the EXISTING QuickJS guest,
+          // never in Node or a shell. No automatic script discovery/execution.
+          if(activeTool)return {ok:false,error:{code:'CODE_MODE_NESTED_PARALLEL_DENIED',message:'Await the active nested call before loading a script.'}};
+          if(++calls>input.max_calls||++scriptLoads>4)return {ok:false,error:{code:'CODE_MODE_CALL_LIMIT',message:'Script-load or nested-call budget exhausted (up to 4 file scripts).'}};
+          if(typeof a.path!=='string'||typeof a.expected_sha256!=='string'||!/^[a-f0-9]{64}$/i.test(a.expected_sha256))
+            return {ok:false,error:{code:'INVALID_ARGUMENT',message:'tools.scripts.run requires an allowed path and exact expected_sha256 from read_code_file.'}};
+          activeTool=true;
+          try{
+            const f=await withCallContext({...parent??{id:workflowId,remote:false,client:null},signal:controller.signal},()=>withSourceBufferScope(async()=>{
+              const canonical=await validatePath(a.path as string);
+              if(sensitive(canonical))throw new AgentError('PATH_NOT_ALLOWED','Sensitive files cannot be loaded as scripts.');
+              const snapshot=await textFile(canonical,MAX_FILE_SCRIPT_BYTES);
+              const current=await validatePath(a.path as string);
+              if((process.platform==='win32'?current.toLowerCase():current)!==(process.platform==='win32'?snapshot.path.toLowerCase():snapshot.path))throw new AgentError('PATH_CHANGED','Script target changed during loading.');
+              if(snapshot.sha256!==String(a.expected_sha256).toLowerCase())throw new AgentError('FILE_CONFLICT','Script SHA-256 changed. Read and review the current source before loading.');
+              controller.signal.throwIfAborted();return {source:normalizeCodeModeSource(snapshot.text),sha256:snapshot.sha256};
+            }));
+            controller.signal.throwIfAborted();return {ok:true,value:f};
+          }finally{activeTool=false;}
+        }
         if(request.name==='session_open'){
           const record=await openProjectSession({
             name:typeof a.name==='string'?a.name:undefined,
@@ -1385,7 +1418,7 @@ export async function executeCodeMode(
           const outputTruncated=fullRendered.length>MAX_FINAL_RESPONSE||!!finalHandle;
           const continuation=continuationState(finalHandle??undefined);
           const rendered=finalHandle
-            ?adaptiveFinalText(fullRendered,18_000)+'\n[Full final result retained in local resultHandle '+finalHandle.id+'. Continue inside Code Mode with tools.results.search/get; direct fallback is not recommended just because this output is large.]'
+            ?adaptiveFinalText(fullRendered,6_000)+'\n[Full final result retained in local resultHandle '+finalHandle.id+'. Continue inside Code Mode with tools.results.search/get; direct fallback is not recommended just because this output is large.]'
             :outputTruncated
               ?fullRendered.slice(0,MAX_FINAL_RESPONSE)+'\n[CODE MODE RESULT TRUNCATED: stay in Code Mode and return a smaller summary/page; do not switch to direct fallback solely because of size.]'
               :fullRendered;
