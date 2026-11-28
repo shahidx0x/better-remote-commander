@@ -2,6 +2,10 @@
 import type ts from 'typescript';
 import path from 'node:path';
 import { textFile } from './workspace.js';
+import {validatePath} from '../core/tools/filesystem.js';
+import {withCallContext} from '../context.js';
+import {readOnlyCoalescer} from './read-only-coalescer.js';
+import {sourceByteAdmission,withSourceBufferScope} from './memory-admission.js';
 import { AgentError } from './errors.js';
 import { checkCancelled, getCallContext } from '../context.js';
 import {commandCpuAdmission} from './resource-admission.js';
@@ -47,39 +51,51 @@ export interface ParsedCode {
     diagnostics: SyntaxIssue[];
     truncated: boolean;
 }
-const cache = new Map<string, ParsedCode>();
-const cacheAccess = new WeakMap<ParsedCode, number>();
-const retainedBytes = (p: ParsedCode) => p.text.length * 2 + JSON.stringify([p.symbols,p.imports,p.diagnostics]).length * 2 + 1024;
-let cachedBytes = 0;
-let cacheHits = 0, cacheMisses = 0;
-export async function parseCode(file: string): Promise<ParsedCode> {
-    pruneCodeCache();
-    const f = await textFile(file, 1024 * 1024);
-    checkCancelled();
-    const key = f.path + '\0' + f.sha256, hit = cache.get(key);
-    if (hit) {
-        cacheHits++;
-        cacheAccess.set(hit, Date.now());
-        cache.delete(key);
-        cache.set(key, hit);
-        return hit;
-    }
-    cacheMisses++;
-    const parsed = await parseSource(f.path, f.text, f.sha256);
-    for (const [k, v] of cache)
-        if (v.path === f.path) {
-            cachedBytes -= retainedBytes(v);
-            cache.delete(k);
-        }
-    cache.set(key, parsed);
-    cacheAccess.set(parsed, Date.now());
-    cachedBytes += retainedBytes(parsed);
-    while (cache.size > 32 || cachedBytes > 4 * 1024 * 1024) {
-        const first = cache.entries().next().value!;
-        cachedBytes -= retainedBytes(first[1]);
-        cache.delete(first[0]);
-    }
-    return parsed;
+type CacheRow={parsed:ParsedCode;bytes:number;at:number};
+const cache=new Map<string,CacheRow>();
+let cachedBytes=0,cacheGeneration=0,cacheHits=0,cacheMisses=0,sharedParses=0,actualParses=0,sizeMeasurements=0;
+const retainedBytes=(p:ParsedCode)=>{
+ sizeMeasurements++;
+ return p.text.length*2+JSON.stringify([p.symbols,p.imports,p.diagnostics]).length*2+1024;
+};
+function removeCached(key:string){const row=cache.get(key);if(row){cachedBytes-=row.bytes;cache.delete(key);}}
+function remember(key:string,parsed:ParsedCode,generation:number){
+ if(generation!==cacheGeneration)return;
+ const bytes=retainedBytes(parsed);
+ if(bytes>4*1024*1024)return;
+ for(const [k,row]of cache)if(row.parsed.path===parsed.path)removeCached(k);
+ cache.set(key,{parsed,bytes,at:Date.now()});cachedBytes+=bytes;
+ while(cache.size>32||cachedBytes>4*1024*1024)removeCached(cache.keys().next().value!);
+}
+export async function parseCode(file:string):Promise<ParsedCode>{
+ return withSourceBufferScope(async()=>{
+  pruneCodeCache();
+  const f=await textFile(file,1024*1024);
+  checkCancelled();
+  const key=f.path+'\0'+f.sha256,hit=cache.get(key);
+  if(hit){cacheHits++;hit.at=Date.now();cache.delete(key);cache.set(key,hit);return hit.parsed;}
+  cacheMisses++;
+  const origin=getCallContext(),generation=cacheGeneration;
+  // The key is a freshly authorized, full-content snapshot, not mtime.
+  // Subscriber cancellation does not cancel an independent reader; the
+  // shared parser owns its own reservation until it actually settles.
+  const work=async(signal:AbortSignal)=>{
+   const release=sourceByteAdmission.reserve(f.text.length*2+1024);
+   try{
+    actualParses++;
+    const run=()=>parseSource(f.path,f.text,f.sha256);
+    const parsed=origin?await withCallContext({...origin,signal},run):await run();
+    signal.throwIfAborted();remember(key,parsed,generation);return parsed;
+   }finally{release();}
+  };
+  const {value,coalesced}=await readOnlyCoalescer.run('read_symbol',{path:f.path,sha256:f.sha256},origin?.signal,work,'verified-parser');
+  if(coalesced)sharedParses++;
+  checkCancelled();
+  const current=await validatePath(file);
+  if((process.platform==='win32'?current.toLowerCase():current)!==(process.platform==='win32'?f.path.toLowerCase():f.path))
+   throw new AgentError('FILE_CHANGED','Source path changed during parsing. Read again.',true);
+  checkCancelled();return value;
+ });
 }
 export async function parseSource(file: string, text: string, hash = ''): Promise<ParsedCode> {
     const spec = languageFor(file);
@@ -174,6 +190,6 @@ export function selectSymbol(parsed: ParsedCode, name: string, line?: number): C
         throw new AgentError('AMBIGUOUS_SYMBOL', `Found ${choices.length} matches. Supply the qualified name and start line from code_outline.`);
     return choices[0];
 }
-export function pruneCodeCache(now = Date.now(), all = false, ttl = 300000) { let n=0; for(const [key,value] of cache) if(all || now-(cacheAccess.get(value)??0)>ttl){cachedBytes-=retainedBytes(value);cache.delete(key);n++;}return n;}
-export function clearCodeCache() { cache.clear(); cachedBytes = 0; closeParserWorkers(); }
-export function codeCacheStatus() { return { entries: cache.size, bytes: cachedBytes, hits: cacheHits, misses: cacheMisses, parser: parserStatus(), persistent: false }; }
+export function pruneCodeCache(now = Date.now(), all = false, ttl = 300000) { let n=0;if(all)cacheGeneration++;for(const [key,row] of cache)if(all||now-row.at>ttl){removeCached(key);n++;}return n;}
+export function clearCodeCache() { cacheGeneration++;cache.clear(); cachedBytes = 0; closeParserWorkers(); }
+export function codeCacheStatus() { return { entries: cache.size, bytes: cachedBytes, hits: cacheHits, misses: cacheMisses, sharedParses, actualParses, sizeMeasurements, parser: parserStatus(), persistent: false }; }

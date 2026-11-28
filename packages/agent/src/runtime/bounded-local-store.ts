@@ -51,7 +51,7 @@ interface Accounting {root:string;generation:string;stamp:string;at:number;rows:
 interface WriteLease {guard:()=>Promise<void>;mark:()=>Promise<string>;root:string;}
 export interface LocalWriteOptions{keep?:number;expectedRevision?:string|null;skipIdentical?:boolean;}
 export interface LocalWrite{category:string;id:string;value:unknown;options?:LocalWriteOptions;}
-interface PreparedWrite{category:string;id:string;dest:string;name:string;bytes:Buffer;keep?:number;expectedRevision?:string|null;fingerprint?:string;}
+interface PreparedWrite{category:string;id:string;dest:string;name:string;bytes:Buffer;keep?:number;expectedRevision?:string|null;fingerprint?:string;release:()=>void;}
 type Publication={bytes:number;pruned:number;metadata:LocalRecordMetadata};
 export interface LocalRecordMetadata {
   id:string;
@@ -445,30 +445,43 @@ export class BoundedLocalStore {
     return run;
   }
   private prepare(category:string,id:string,value:unknown,options?:LocalWriteOptions):PreparedWrite{
+    // Validate identifiers before encoding and before reserving publication RAM.
+    const dest=this.file(category,id),name=path.basename(dest),keep=options?.keep;
+    if(keep!==undefined)retentionLimit(keep);
+    if(options?.expectedRevision!==undefined&&options.expectedRevision!==null&&typeof options.expectedRevision!=='string')
+      throw new AgentError('INVALID_ARGUMENT','Invalid expected local record revision.');
+    const lane=this.publicationLane(category);
+    // A conservative transient reservation covers the native JSON encoder.
+    // Inputs are internal bounded records; native stringify is not itself a
+    // streaming allocator, so this is an admission estimate, not a heap cap.
+    let release=lane.reserve((Buffer.isBuffer(value)?Math.min(value.length,this.maxRecordBytes):this.maxRecordBytes)+512);
+    try{
     let digest:string|undefined;
-    let bytes:Buffer;
+    let encoded:string|Buffer;
     if(options?.skipIdentical&&(this.family==='task-checkpoints'||this.family==='worker-plan-checkpoints')){
       // Encode the stable checkpoint once. The touch timestamp is a
       // heartbeat, not a change to verification, scope or worker revision.
       const {touchedAt,...stable}=value as Record<string,unknown>;
       const json=JSON.stringify(stable);
       digest=createHash('sha256').update(json).digest('hex');
-      bytes=Buffer.from(json.slice(0,-1)+',"touchedAt":'+JSON.stringify(touchedAt)+'}','utf8');
-    }else bytes=this.family==='job-output'&&Buffer.isBuffer(value)?Buffer.from(value):Buffer.from(JSON.stringify(value),'utf8');
+      encoded=json.slice(0,-1)+',"touchedAt":'+JSON.stringify(touchedAt)+'}';
+    }else encoded=this.family==='job-output'&&Buffer.isBuffer(value)?value:JSON.stringify(value);
     if(this.family==='job-output'&&!Buffer.isBuffer(value))throw new AgentError('INVALID_ARGUMENT','Spill publication requires bytes.');
-    if(bytes.length>this.maxRecordBytes)
+    if(typeof encoded!=='string'&&!Buffer.isBuffer(encoded))throw new AgentError('INVALID_ARGUMENT','Local record must be JSON or spill bytes.');
+    const size=typeof encoded==='string'?Buffer.byteLength(encoded,'utf8'):encoded.length;
+    if(size>this.maxRecordBytes)
       throw new AgentError('LOCAL_STORE_RECORD_TOO_LARGE',
         'Local agent record exceeds '+this.maxRecordBytes+' bytes; reduce the workflow/index payload.');
-    const keep=options?.keep;
-    if(keep!==undefined)retentionLimit(keep);
-    const dest=this.file(category,id),name=path.basename(dest);
-    if(options?.expectedRevision!==undefined&&options.expectedRevision!==null&&typeof options.expectedRevision!=='string')
-      throw new AgentError('INVALID_ARGUMENT','Invalid expected local record revision.');
-    return {category,id,dest,name,bytes,keep,expectedRevision:options?.expectedRevision,fingerprint:options?.skipIdentical?(digest??createHash('sha256').update(bytes).digest('hex')):undefined};
+    // Synchronous transition: no other queued task can intervene between
+    // the temporary encoder reservation and exact retained buffer charge.
+    release();release=lane.reserve(size+512);
+    const bytes=typeof encoded==='string'?Buffer.from(encoded,'utf8'):Buffer.from(encoded);
+    return {category,id,dest,name,bytes,keep,expectedRevision:options?.expectedRevision,fingerprint:options?.skipIdentical?(digest??createHash('sha256').update(bytes).digest('hex')):undefined,release};
+    }catch(error){release();throw error;}
   }
   async put(category:string,id:string,value:unknown,options?:LocalWriteOptions):Promise<Publication>{
-    const prepared=this.prepare(category,id,value,options),release=this.reservePublication(prepared);
-    try{return (await this.publish([prepared]))[0];}finally{release();}
+    const prepared=this.prepare(category,id,value,options);
+    try{return (await this.publish([prepared]))[0];}finally{prepared.release();}
   }
   /** One cooperative lease and generation for several independent atomic
    * publications. Not an all-or-nothing multi-file transaction. All targets
@@ -478,19 +491,19 @@ export class BoundedLocalStore {
     if(!writes.length||writes.length>50)throw new AgentError('INVALID_ARGUMENT','Local store batch must contain 1-50 records.');
     const prepared:PreparedWrite[]=[],releases:(()=>void)[]=[],names=new Set<string>();let total=0;
     try{
-      for(const w of writes){const row=this.prepare(w.category,w.id,w.value,w.options);
+      for(const w of writes){const row=this.prepare(w.category,w.id,w.value,w.options);releases.push(row.release);
         if(names.has(row.name))throw new AgentError('INVALID_ARGUMENT','Duplicate local store batch target.');
         total+=row.bytes.length;if(total>MAX_BATCH_BYTES)throw new AgentError('LOCAL_STORE_BATCH_TOO_LARGE','Local storage batch exceeds 8 MiB.');
-        releases.push(this.reservePublication(row));names.add(row.name);prepared.push(row);
+        names.add(row.name);prepared.push(row);
       }
       return await this.publish(prepared);
     }finally{for(const release of releases)release();}
   }
-  private reservePublication(w:PreparedWrite){
+  private publicationLane(category:string){
     // Bulk source indexes/output must not consume receipt/ledger capacity.
     const bulk=this.family==='job-output'||this.family==='result-spool'||this.family==='terminal-journal'||this.name==='semantic-cache-v1'||
-      (this.name==='harness-vnext'&&['result','snippet','session','alias'].includes(w.category));
-    return (bulk?storageByteAdmission:recoveryByteAdmission).reserve(w.bytes.length+512);
+      (this.name==='harness-vnext'&&['result','snippet','session','alias'].includes(category));
+    return bulk?storageByteAdmission:recoveryByteAdmission;
   }
   private async publish(items:PreparedWrite[]):Promise<Publication[]>{
     return this.serial(()=>this.lease(async lease=>{

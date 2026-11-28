@@ -2,8 +2,10 @@
 import {checkCancelled} from '../context.js';
 
 export function recoverEditAnchor(content:string,wanted:string,actual:number){
- const lines=content.split('\n');
- const anchor=wanted.split('\n').map(s=>s.trim());
+ // Only the inspected diagnostic prefix and at most 80 following lines
+ // are needed. Do not allocate an unbounded full-file line array on failure.
+ const lines=content.split('\n',100080);
+ const anchor=wanted.split('\n',81).map(s=>s.trim());
  const meaningful=anchor.map((s,i)=>({s,i})).filter(x=>x.s.length>=4).sort((a,b)=>b.s.length-a.s.length);
  const probe=meaningful[0]??{s:anchor.find(s=>s.length>0)??'',i:0};
  const windows:{startLine:number;endLine:number;text:string;truncated:boolean}[]=[];

@@ -38,7 +38,25 @@ export function renderResultText(data:Record<string,unknown>,serialized?:string)
  * This never changes isError, non-text blocks, schemas, _meta, or the full
  * structured result. Text-only MCP clients can set BRC_RESULT_TEXT_MODE=legacy.
  */
-const dedupeStats={inspected:0,rewritten:0,avoidedTextChars:0};
+const dedupeStats={inspected:0,rewritten:0,avoidedTextChars:0,whitespaceMatches:0,parseFallbacks:0};
+// Exact lexical equality after removing JSON whitespace outside strings.
+// Unlike a regex, this cannot remove significant whitespace inside values.
+export function sameJsonIgnoringWhitespace(original:string,compact:string){
+ let j=0,inString=false,escaped=false;
+ for(let i=0;i<original.length;i++){
+  const c=original[i];
+  if(!inString&&(c===' '||c==='\n'||c==='\r'||c==='\t')){
+   // Whitespace inside a number/literal is invalid JSON, not formatting.
+   const structural=(v:string|undefined)=>v!==undefined&&'{}[],:'.includes(v);
+   if(j>0&&j<compact.length&&!structural(compact[j-1])&&!structural(compact[j]))return false;
+   continue;
+  }
+  if(c!==compact[j++])return false;
+  if(inString){if(escaped)escaped=false;else if(c==='\\')escaped=true;else if(c==='"')inString=false;}
+  else if(c==='"')inString=true;
+ }
+ return j===compact.length&&!inString;
+}
 export function compactDuplicatedToolText<T extends ToolResult>(out:T):T{
  if(resultPresentationMode()!=='compact'||!out.structuredContent||
     out.content?.length!==1)return out;
@@ -52,7 +70,9 @@ export function compactDuplicatedToolText<T extends ToolResult>(out:T):T{
  if(!compact||compact.length<=THRESHOLD)return out;
  dedupeStats.inspected++;
  let same=original.trim()===compact;
+ if(!same&&sameJsonIgnoringWhitespace(original,compact)){same=true;dedupeStats.whitespaceMatches++;}
  if(!same){
+  dedupeStats.parseFallbacks++;
   try{
    const decoded:unknown=JSON.parse(original);
    same=JSON.stringify(decoded)===compact;

@@ -17,11 +17,12 @@ import {jobRedactionStatus,clearJobRedactionCache} from './job-redaction-cache.j
 import {harnessStateStore,semanticCacheStore,jobHistoryStore,operationalStores,additionalRecoveryStores} from './bounded-local-store.js';
 const clearAccounting=()=>{harnessStateStore.clearAccounting();semanticCacheStore.clearAccounting();jobHistoryStore.clearAccounting();for(const store of [...operationalStores,...additionalRecoveryStores])store.clearAccounting();clearJobRedactionCache();};
 import {sweepOperationalRetention,operationalRetentionStatus} from './operational-retention.js';
+import {pressureWorkStarted,pressureWorkFinished} from './system-pressure.js';
 export const CONTEXT_CACHE_BUDGET = 128 * 1024 * 1024;
 let timer: NodeJS.Timeout | undefined, idleTimer: NodeJS.Timeout | undefined;
 let lastCheck = 0, lastOpportunisticPrune=0, evictions = 0, pressureEvictions=0, cleanupErrors = 0, activeCalls = 0;
 const PRESSURE_RSS=320*1024*1024,LOW_FREE_BYTES=256*1024*1024;
-const inMemoryPressure=()=>process.memoryUsage().rss>PRESSURE_RSS || os.freemem()<LOW_FREE_BYTES;
+const inMemoryPressure=()=>process.memoryUsage.rss()>PRESSURE_RSS || os.freemem()<LOW_FREE_BYTES;
 // Keep a short-lived working set for fast repeated edits/navigation. Release
 // idle worker/cache references after a minute; under memory pressure prune sooner.
 const IDLE_RELEASE_MS = 60_000;
@@ -29,12 +30,12 @@ const IDLE_RELEASE_MS = 60_000;
 /** Release agent-owned caches shortly after the LAST tool finishes, never during work.
  * V8 manages garbage collection; forcing full GC would cause new CPU spikes. */
 export function markToolStarted(): void {
-    activeCalls++;
+    activeCalls++;pressureWorkStarted();
     clearTimeout(idleTimer);
     idleTimer = undefined;
 }
 export function markToolFinished(): void {
-    activeCalls = Math.max(0, activeCalls - 1);
+    if(activeCalls>0){activeCalls--;pressureWorkFinished();}
     if (activeCalls || idleTimer) return;
     idleTimer = setTimeout(() => {
         idleTimer = undefined;
@@ -72,7 +73,7 @@ export function cacheStatus(){
         semanticNavigation:semanticTsManager.status(),
         sharedProjectManifest:sharedProjectManifest.status(),
         operationalRetention:operationalRetentionStatus(),
-        evictions, cleanupErrors, rssBytes: process.memoryUsage().rss,
+        evictions, cleanupErrors, rssBytes: process.memoryUsage.rss(),
         note: 'Budgets cover managed cache payloads and BRC scratch, not installed packages, user projects, Docker images, operational authentication databases or an OS-enforced total RSS limit. Native decoding/parser allocations and JS object overhead are reported separately through process memory.' };
 }
 export function reclaimCaches(now = Date.now(), force = false) {
@@ -102,7 +103,7 @@ export function reclaimCaches(now = Date.now(), force = false) {
             pruneCodeCache(now,true)+sharedProjectManifest.pruneIdle(now,true);
         releaseIdleParserWorkers();
         semanticTsManager.releaseIdle(now);
-    }else if (process.memoryUsage().rss > 192 * 1024 * 1024) {
+    }else if (process.memoryUsage.rss() > 192 * 1024 * 1024) {
         evictions += codeGraph.pruneIdle(now, false, 60000) + projectIndex.pruneIdle(now, false, 60000) + pruneCodeCache(now, false, 60000);
         releaseIdleParserWorkers();
     }

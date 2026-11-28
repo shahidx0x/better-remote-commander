@@ -32,6 +32,6 @@ export function resourceDiagnostics(){
   findings.push({signal:'storage_service',observation:'Repeated slow storage transactions reduced admission to one slot',action:'Check disk load and lock contention. Service time is not a physical disk-latency measurement.'});
  if(scheduler.admitted>=5&&scheduler.waitP95UpperMs>=250)
   findings.push({signal:'scheduler_wait',observation:'Remote scheduler lifetime P95 upper estimate '+scheduler.waitP95UpperMs+' ms',action:'Compare queue wait with native tool timings.'});
- return {memory,hashing:streamingHashStatus(),scheduler,lanes,pressure:{level:pressure.level,cpuPercent:pressure.cpuPercent,freeBytes:pressure.memory.freeBytes,eventLoop:pressure.eventLoop},storage,findings:findings.slice(0,12),
+ return {memory,hashing:streamingHashStatus(),scheduler,lanes,pressure:{level:pressure.level,cpuPercent:pressure.cpuPercent,freeBytes:pressure.memory.freeBytes,eventLoop:pressure.eventLoop,sampling:pressure.sampling},storage,findings:findings.slice(0,12),
   policy:'Process-local counters and bounded heuristic hints, not a causal diagnosis. Lifetime counters reset on agent restart; storage counts are logical operations, not physical disk bytes. No additional sampling or background workers.'};
 }

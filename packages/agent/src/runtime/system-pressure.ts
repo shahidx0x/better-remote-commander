@@ -7,7 +7,13 @@ import {pressureConcurrencyLimit} from './parallel-capacity.js';
 type PressureLevel='normal'|'warm'|'high'|'critical';
 interface CpuTotals {idle:number;total:number}
 
-const SAMPLE_MS=1000;
+const SAMPLE_MS=1000,IDLE_MS=5000,IDLE_AFTER=30000;
+let activeWork=0,lastWorkAt=Date.now(),samplingMs=SAMPLE_MS,sampleCount=0;
+let timer:NodeJS.Timeout|undefined;
+function schedule(ms:number){clearTimeout(timer);samplingMs=ms;expected=Date.now()+ms;timer=setTimeout(tick,ms);timer.unref();}
+function tick(){sample();sampleCount++;schedule(activeWork||Date.now()-lastWorkAt<IDLE_AFTER?SAMPLE_MS:IDLE_MS);}
+export function pressureWorkStarted(){activeWork++;lastWorkAt=Date.now();if(samplingMs!==SAMPLE_MS){sample();sampleCount++;schedule(SAMPLE_MS);}}
+export function pressureWorkFinished(){activeWork=Math.max(0,activeWork-1);lastWorkAt=Date.now();}
 const MAX_LAG_SAMPLES=24;
 let cpuEwma=0;
 let lastCpu:CpuTotals|undefined;
@@ -41,12 +47,10 @@ function sample(){
   const lag=Math.max(0,now-expected);
   lagSamples.push(lag);
   if(lagSamples.length>MAX_LAG_SAMPLES)lagSamples.shift();
-  expected=now+SAMPLE_MS;
   cachedLagP95=Math.round(percentile(lagSamples,0.95));lastSampleAt=now;
 }
 lastCpu=totals();
-const timer=setInterval(sample,SAMPLE_MS);
-timer.unref?.();
+schedule(SAMPLE_MS);
 
 function levelFor(cpu:number,freeRatio:number,freeBytes:number,lagP95:number):PressureLevel{
   if(freeBytes<768*1024*1024||freeRatio<0.06||(cpu>0.94&&lagP95>120)||lagP95>250)return 'critical';
@@ -73,7 +77,7 @@ export function systemPressureStatus(){
     cpuPercent:Math.round(cpuUtilization*1000)/10,
     memory:{totalBytes,freeBytes,freeRatio:Math.round(freeRatio*1000)/1000},
     eventLoop:{lagP95Ms,samples:lagSamples.length},
-    lastSampleAt,
+    lastSampleAt,sampling:{intervalMs:samplingMs,activeWork,samples:sampleCount,idleAfterMs:IDLE_AFTER},
     suggestedSafeParallelism:pressureConcurrencyLimit(level),
     policy:'RAM-only pressure sampler. Capacity shrinks under sustained CPU use, low free memory, or event-loop lag; it grows again automatically when pressure clears.',
   };

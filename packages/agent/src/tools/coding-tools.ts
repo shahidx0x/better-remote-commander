@@ -30,6 +30,9 @@ import {harnessStateStore,semanticCacheStore,callOutcomeStore,mutationReceiptSto
 import {automaticHashReuseStatus} from '../runtime/source-observations.js';
 import {sourcePageCacheGet,sourcePageCachePut,sourcePageCacheStatus} from '../runtime/source-page-cache.js';
 import {sensitive} from '../runtime/workspace.js';
+import {streamSourceWindow,sourceExtractionStatus} from '../runtime/source-window.js';
+import {countExact,buildExactReplacement,exactEditStatus} from '../runtime/exact-edit.js';
+import {sourceByteAdmission} from '../runtime/memory-admission.js';
 
 const SnapshotSchema = z.object({ path:z.string().min(1), ifNoneMatch:ContextReceiptSchema, offset:z.number().int().min(0).default(0), length:z.number().int().min(1).max(2000).default(200), charOffset:z.number().int().min(0).optional(), charLength:z.number().int().min(1).max(100000).default(DEFAULT_READ_CHARS), maxChars:z.number().int().min(1000).max(100000).optional().describe('Text budget for source line reads, default 12000. Larger reads require an explicit budget; follow next for contiguous source.') });
 const ContextSchema = z.object({ path:z.string().min(1), pattern:z.string().min(1), literalSearch:z.boolean().default(true), filePattern:z.string().optional(), maxResults:z.number().int().min(1).max(50).default(10), contextLines:z.number().int().min(0).max(30).default(5) });
@@ -79,44 +82,19 @@ import {mutationChainStatus} from '../runtime/mutation-chain.js';
 
 export async function snapshot(file:string, offset=0, length=200, charOffset?:number, charLength=DEFAULT_READ_CHARS, maxChars?:number) {
   file=await validatePath(file);
-  const bytes=await readBounded(file,8*1024*1024);
-  return snapshotFromBytes(file,bytes,sha256(bytes),offset,length,charOffset,charLength,maxChars);
-}
-function snapshotFromBytes(file:string,bytes:Buffer,digest:string,offset:number,length:number,charOffset:number|undefined,charLength:number,maxChars?:number){
-  const content=decodeCode(bytes);
-  if(charOffset!==undefined) {
-    const text=content.slice(charOffset,charOffset+Math.min(charLength,maxChars??charLength));
-    const hasMore=charOffset+text.length<content.length;
-    return {path:file,sha256:digest,sizeBytes:bytes.length,mode:'characters',
-      charOffset,charLength:text.length,totalChars:content.length,text,truncated:hasMore,
-      nextCharOffset:hasMore?charOffset+text.length:null,
-      next:hasMore?{tool:'read_code_file',args:{path:file,charOffset:charOffset+text.length,charLength,...(maxChars?{maxChars}:{})}}:null,
-      note:hasMore?'Request nextCharOffset to continue, do not treat partial source as complete.':'Character range complete.'};
-  }
-  const lines=content.split('\n');
-  const selected=lines.slice(offset,offset+length).join('\n'),text=selected.slice(0,maxChars??DEFAULT_READ_CHARS);
-  const oversized=selected.length>text.length, hasMore=oversized||offset+length<lines.length;
-  let startChar=0;
-  for(let i=0;i<Math.min(offset,lines.length);i++)startChar+=lines[i].length+1;
-  return {path:file,sha256:digest,sizeBytes:bytes.length,offset,
-    length:Math.min(length,Math.max(0,lines.length-offset)),totalLines:lines.length,text,startCharOffset:startChar,totalChars:content.length,
-    truncated:hasMore,moreLines:offset+length<lines.length,
-    ...(oversized?{nextCharOffset:startChar+text.length,characterTruncated:true}:{}),
-    next:oversized?{tool:'read_code_file',args:{path:file,charOffset:startChar+text.length,charLength:maxChars??DEFAULT_READ_CHARS},
-      note:'Continue immediately after the returned contiguous prefix; do not restart at character zero.'}:
-      hasMore?{tool:'read_code_file',args:{path:file,offset:offset+length,length,...(maxChars?{maxChars}:{})}}:null};
+  return streamSourceWindow(file,{offset,length,charOffset,charLength,maxChars});
 }
 async function readCodeFile(raw:unknown):Promise<ToolResult> {
  const a=SnapshotSchema.parse(raw);
  try{
-  const file=await validatePath(a.path),bytes=await readBounded(file,8*1024*1024),digest=sha256(bytes);
+  const file=await validatePath(a.path),window=await streamSourceWindow(file,a),digest=window.sha256;
   const receipt=sourcePageReceipt(file,digest,[a.offset,a.length,a.charOffset,a.charLength,a.maxChars]);
-  if(receipt===a.ifNoneMatch)return result({path:file,sha256:digest,sizeBytes:bytes.length,receipt,notModified:true,note:'Same source page. Reuse the previously received page and its pagination; omit ifNoneMatch for full source.'});
+  if(receipt===a.ifNoneMatch)return result({path:file,sha256:digest,sizeBytes:window.sizeBytes,receipt,notModified:true,note:'Same source page. Reuse the previously received page and its pagination; omit ifNoneMatch for full source.'});
   // Fresh access validation and raw-byte hashing ALWAYS precede reuse.
   const cacheable=!sensitive(file);
   const cached=cacheable?sourcePageCacheGet(receipt):undefined;
   if(cached)return result(cached);
-  const page={...snapshotFromBytes(file,bytes,digest,a.offset,a.length,a.charOffset,a.charLength,a.maxChars),receipt};
+  const page={...window,receipt};
   if(cacheable)sourcePageCachePut(receipt,page);
   return result(page);
  }
@@ -197,6 +175,8 @@ async function editFiles(raw:unknown):Promise<ToolResult> {
   return withFileLocks(paths,async()=>{
     const prepared:{path:string;before:Buffer;after:Buffer;beforeHash:string;afterHash:string;safelyRebased:boolean;alreadyApplied:boolean}[]=[];
     let bytesTotal=0;
+    const retainedOutputs:(()=>void)[]=[];
+    try{
     for(let i=0;i<a.files.length;i++){
       checkCancelled();
       const f=a.files[i],before=await readBounded(paths[i]);
@@ -211,15 +191,20 @@ async function editFiles(raw:unknown):Promise<ToolResult> {
       const staleHash=beforeHash!==f.expected_sha256.toLowerCase();
       let safelyRebased=false;
       let alreadyApplied=true;
+      let currentRelease:(()=>void)|undefined;
+      let contentBytes=Buffer.byteLength(content);
+      try{
       for(const [editIndex,e] of f.edits.entries()){
         const old=normalize(e.old_string),next=normalize(e.new_string);
-        const parts=content.split(old),count=parts.length-1;
+        const {count,positions}=countExact(content,old,e.expected_replacements);
         if(count===e.expected_replacements){
-          content=parts.join(next);
+          const replacement=buildExactReplacement(content,old,next,positions);
+          currentRelease?.();currentRelease=replacement.release;
+          content=replacement.text;contentBytes=replacement.bytes;
           alreadyApplied=false;
           if(staleHash)safelyRebased=true;
         }else if(count===0){
-          const nextCount=next.length?content.split(next).length-1:0;
+          const nextCount=countExact(content,next).count;
           if(!staleHash||!next.length||nextCount!==e.expected_replacements)
             return editMismatch(staleHash?'FILE_CONFLICT':'EDIT_MISMATCH',
               `File ${i+1}: source changed and the exact edit cannot be proven safe (expected ${e.expected_replacements} old matches, found 0; replacement matches ${nextCount}). No files were written.`,
@@ -229,11 +214,14 @@ async function editFiles(raw:unknown):Promise<ToolResult> {
             `File ${i+1}: expected ${e.expected_replacements} matches, found ${count}. No files were written.`,
             paths[i],beforeHash,original,old,i,editIndex,count);
         }
-        if(Buffer.byteLength(content)>8*1024*1024)throw new AgentError('FILE_TOO_LARGE','Edited file would exceed 8 MiB.');
       }
+      // Reserve the output buffer before allocating it and keep it through
+      // commit/rollback, independent of the short-lived intermediate string.
+      const release=sourceByteAdmission.reserve(contentBytes+256);retainedOutputs.push(release);
       const after=Buffer.from(content,'utf8');
       prepared.push({path:paths[i],before,after,beforeHash,afterHash:sha256(after),
         safelyRebased,alreadyApplied});
+      }finally{currentRelease?.();}
     }
     const committed:typeof prepared=[];
     try {
@@ -259,6 +247,7 @@ async function editFiles(raw:unknown):Promise<ToolResult> {
       hunks:a.files[i].edits.map((e,index)=>({index,expectedReplacements:e.expected_replacements,
         beforePreview:e.old_string.slice(0,240),afterPreview:e.new_string.slice(0,240),
         truncated:e.old_string.length>240||e.new_string.length>240}))})),atomicity:'Each file replacement is atomic. Multi-file updates validate all exact anchors against the currently locked files first; stale hashes are accepted only when every requested replacement is still uniquely provable or already applied. Commit failures attempt conflict-aware rollback; not crash-atomic across files.'});
+    }finally{for(const release of retainedOutputs)release();}
   });
 }
 
@@ -290,7 +279,7 @@ export const CODING_TOOL_HANDLERS:Record<string,(args:Record<string,unknown>)=>P
     // A call's durable metadata is queried separately from the large live
     // diagnostics. This never replays an execution or returns old tool output.
     if(a.lookupCallId)return result({...await lookupCallOutcome(a.lookupCallId)});
-    if(a.performanceOnly){const reuse=readOnlyCoalescer.status();return result({resourceDiagnostics:resourceDiagnostics(),performance:agentPerformanceStatus(),reuse:{readStarted:reuse.started,readJoined:reuse.joined,bypassedForMutation:reuse.bypassedForMutation,jobs:jobReuseStatus()},recovery:recoveryCheckpointPerformance(),verification:verificationPerformanceStatus(),preflight:projectPreflightStatus(),storage:{harness:harnessStateStore.telemetry(),semantic:semanticCacheStore.telemetry(),jobs:jobHistoryPerformance(),callOutcomes:callOutcomeStore.telemetry(),mutationReceipts:mutationReceiptStore.telemetry(),jobOutput:jobSpillStore.telemetry(),admission:storageIoAdmission.status()},hashReuse:automaticHashReuseStatus(),terminalOutput:terminalManager.outputWaitStatus(),sourcePageCache:sourcePageCacheStatus()});}
+    if(a.performanceOnly){const reuse=readOnlyCoalescer.status();return result({resourceDiagnostics:resourceDiagnostics(),performance:agentPerformanceStatus(),reuse:{readStarted:reuse.started,readJoined:reuse.joined,bypassedForMutation:reuse.bypassedForMutation,jobs:jobReuseStatus()},recovery:recoveryCheckpointPerformance(),verification:verificationPerformanceStatus(),preflight:projectPreflightStatus(),storage:{harness:harnessStateStore.telemetry(),semantic:semanticCacheStore.telemetry(),jobs:jobHistoryPerformance(),callOutcomes:callOutcomeStore.telemetry(),mutationReceipts:mutationReceiptStore.telemetry(),jobOutput:jobSpillStore.telemetry(),admission:storageIoAdmission.status()},hashReuse:automaticHashReuseStatus(),terminalOutput:terminalManager.outputWaitStatus(),sourcePageCache:sourcePageCacheStatus(),sourceExtraction:sourceExtractionStatus(),exactEdits:exactEditStatus(),parserCache:codeCacheStatus()});}
     return result({resourceDiagnostics:resourceDiagnostics(),callOutcomes:callOutcomeStatus(),operations:operationStatus(),latency:activity.metrics(),executionKernel:executionKernelStatus(),loopGuard:repeatFailureGuard.status(),workerPlanCheckpoints:workerPlanCheckpointStatus(),commandEnvironment:commandEnvironmentStatus(),sourceObservations:sourceObservationStatus(),sourcePageCache:sourcePageCacheStatus(),performance:agentPerformanceStatus(),resultPresentation:resultPresentationStatus(),responseWire:resultFrameTelemetry(),resourceLanes:{cpu:commandCpuAdmission.status(),searchIo:searchIoAdmission.status(),pluginStartup:pluginStartupAdmission.status()},commandCpuBudget:commandCpuAdmission.status(),
     managedActivity:{terminalSessions:terminalManager.listActiveSessions().length,
       ripgrepProcesses:searchManager.getActiveSessionCount(),

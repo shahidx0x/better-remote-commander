@@ -6,6 +6,7 @@
  * content, stdout or executable paths are retained here.
  */
 import {spawn,type ChildProcess} from 'node:child_process';
+import {pressureWorkStarted,pressureWorkFinished} from './system-pressure.js';
 
 export type ManagedTerminationState='not_requested'|'root_exit_observed'|'unconfirmed';
 export function managedTerminationState(stopRequested:boolean,rootCloseObserved:boolean):ManagedTerminationState{
@@ -29,12 +30,12 @@ export function observeManagedChild(child:ChildProcess):void{
   if(owners.has(child))return;
   const state:OwnedChild={closeObserved:false,stopRequested:false,spawnErrored:false,nativeJobOwner:false};
   owners.set(child,state);
-  counters.active++;counters.registered++;
+  counters.active++;counters.registered++;pressureWorkStarted();
   counters.peakActive=Math.max(counters.peakActive,counters.active);
   const release=()=>{
     if(state.closeObserved)return;
     state.closeObserved=true;
-    counters.active=Math.max(0,counters.active-1);counters.closed++;
+    counters.active=Math.max(0,counters.active-1);counters.closed++;pressureWorkFinished();
   };
   child.once('close',release);
   child.once('error',()=>{

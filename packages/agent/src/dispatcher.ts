@@ -380,8 +380,9 @@ export async function callTool(name: string, args: Args): Promise<ToolResult> {
         const meta=out.structuredContent;
         if(meta?.dryRun===true)semanticTargets=[];
         else if(name==='edit_files'&&Array.isArray(meta?.files)){
-          const paths=meta.files.map((f:unknown)=>(f as {path?:unknown})?.path);
-          if(paths.length&&paths.every((f:unknown)=>typeof f==='string'))semanticTargets=paths as string[];
+          const files=meta.files as {path?:unknown;changed?:unknown}[];
+          if(files.length&&files.every(f=>typeof f?.path==='string'&&typeof f.changed==='boolean'))
+            semanticTargets=[...new Set(files.filter(f=>f.changed).map(f=>f.path as string))];
         }else if(['write_file','edit_block','edit_code_ranges','replace_symbol'].includes(name)){
           const raw=name==='edit_block'?args.file_path:args.path;
           if(typeof raw==='string'){
