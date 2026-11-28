@@ -7,7 +7,9 @@ import path from 'node:path';
 import {AgentError} from './errors.js';
 import {harnessStateStore} from './bounded-local-store.js';
 import {rootPath} from './workspace.js';
-import {getContextPreview,dropContextPreview} from './context-preview.js';
+import {readAuthorizedContextPreview,dropContextPreview} from './context-preview.js';
+import {captureVerifiedResultAccess,authorizeResultAccess,type ResultAccess} from './result-access.js';
+import {safeUtf16End} from './adaptive-result-budget.js';
 
 const VERSION=1;
 const MAX_PROJECT_STATE_BYTES=96*1024;
@@ -168,8 +170,11 @@ export interface ResultHandleRecord {
   originalBytes:number;
   partial:boolean;
   text:string;
+  access?:ResultAccess;
 }
 async function storeSerializedResult(serialized:string,label:string,originalBytes:number){
+  const access=await captureVerifiedResultAccess();
+  if(!access)throw new AgentError('RESULT_ACCESS_CHANGED','Result access policy changed or is unavailable. Request a fresh authorized view; do not replay mutations.');
   const partial=originalBytes>MAX_RESULT_BYTES;
   let text=serialized;
   if(partial){
@@ -181,7 +186,7 @@ async function storeSerializedResult(serialized:string,label:string,originalByte
   }
   const id=randomUUID().replaceAll('-',''),now=Date.now();
   const record:ResultHandleRecord={version:VERSION,id,label:label.slice(0,120),createdAt:now,
-    touchedAt:now,bytes:Buffer.byteLength(text,'utf8'),originalBytes,partial,text};
+    touchedAt:now,bytes:Buffer.byteLength(text,'utf8'),originalBytes,partial,text,access};
   await harnessStateStore.put('result',id,record);
   return {id,label:record.label,bytes:record.bytes,originalBytes,partial,
     local:true,storageQuotaBytes:30*1024*1024};
@@ -202,7 +207,7 @@ export class WorkflowResultMemo{
   const key=digest(label+'\0'+text),previous=this.rows.get(key);
   if(previous){
    const existing=await harnessStateStore.get<ResultHandleRecord>('result',previous.id);
-   if(existing&&!existing.partial&&existing.text===text&&existing.label===label.slice(0,120)){
+   if(existing&&!existing.partial&&existing.text===text&&existing.label===label.slice(0,120)&&await authorizeResultAccess(existing.access)){
     this.rows.delete(key);this.rows.set(key,previous);this.hits++;return previous;
    }
    this.rows.delete(key);
@@ -222,9 +227,9 @@ function boundedInt(value:number|undefined,fallback:number,min:number,max:number
   return Math.max(min,Math.min(max,typeof value==='number'&&Number.isFinite(value)?Math.trunc(value):fallback));
 }
 export async function readResultHandle(input:{id:string;offset?:number;length?:number;query?:string;limit?:number;contextBefore?:number;contextAfter?:number;caseSensitive?:boolean;peek?:boolean}){
-  const volatileRecord=input.id.startsWith('ctx-')?getContextPreview(input.id):null;
+  const volatileRecord=input.id.startsWith('ctx-')?await readAuthorizedContextPreview(input.id):null;
   const record=input.id.startsWith('ctx-')?volatileRecord:await harnessStateStore.get<ResultHandleRecord>('result',input.id);
-  if(!record)throw new AgentError('RESULT_HANDLE_NOT_FOUND','Local result handle was evicted or does not exist.');
+  if(!record||(!volatileRecord&&!await authorizeResultAccess((record as ResultHandleRecord).access)))throw new AgentError('RESULT_HANDLE_NOT_FOUND','Local result handle was evicted or does not exist, or its original authorization expired. Retrieve fresh authorized data; never replay a mutation for output.');
   // get() already refreshes the on-disk mtime. A read must never reserialize,
   // rewrite and prune the complete store or resurrect a concurrently dropped handle.
   const length=boundedInt(input.length,input.id.startsWith('ctx-')?4000:12_000,200,MAX_RESULT_READ);
@@ -232,8 +237,9 @@ export async function readResultHandle(input:{id:string;offset?:number;length?:n
   const base={id:record.id,label:record.label,bytes:record.bytes,originalBytes:record.originalBytes,partial:record.partial,...(volatileRecord?{volatile:true,redacted:volatileRecord.redacted,expiresAt:volatileRecord.expiresAt}: {})};
   if(input.peek){
     if(input.query?.trim())throw new AgentError('INVALID_ARGUMENT','Choose peek or search, not both.');
-    const headLength=Math.min(record.text.length,Math.ceil(length/2));
-    const tailStart=Math.max(headLength,record.text.length-Math.floor(length/2));
+    const headLength=safeUtf16End(record.text,Math.min(record.text.length,Math.ceil(length/2)));
+    const proposedTail=Math.max(headLength,record.text.length-Math.floor(length/2));
+    const tailStart=safeUtf16End(record.text,proposedTail)===proposedTail?proposedTail:proposedTail+1;
     return {...base,head:record.text.slice(0,headLength),tail:record.text.slice(tailStart),
       omittedChars:tailStart-headLength,totalChars:record.text.length,hasMore:tailStart>headLength,
       nextOffset:headLength};
@@ -256,7 +262,7 @@ export async function readResultHandle(input:{id:string;offset?:number;length?:n
       // Budget the combined returned snippets; prioritize the actual hit.
       const remaining=length-used;
       const start=Math.max(wantedStart,found-Math.max(0,remaining-match[0].length));
-      const end=Math.min(wantedEnd,start+remaining);
+      const end=safeUtf16End(record.text,Math.min(wantedEnd,start+remaining));
       const text=record.text.slice(start,end);
       hits.push({offset:found,startOffset:start,matchLength:match[0].length,text,contextTruncated:start>wantedStart||end<wantedEnd});
       used+=text.length;
@@ -264,11 +270,13 @@ export async function readResultHandle(input:{id:string;offset?:number;length?:n
     return {...base,query:input.query,offset,nextOffset,hasMore:nextOffset<record.text.length,hits,
       returnedChars:used,totalChars:record.text.length};
   }
-  const text=record.text.slice(offset,offset+length),nextOffset=offset+text.length;
+  const text=record.text.slice(offset,safeUtf16End(record.text,Math.min(record.text.length,offset+length))),nextOffset=offset+text.length;
   return {...base,offset,nextOffset,hasMore:nextOffset<record.text.length,text};
 }
 export async function dropResultHandle(id:string){
-  if(id.startsWith('ctx-'))return dropContextPreview(id);
+  if(id.startsWith('ctx-')){if(!await readAuthorizedContextPreview(id))return {id,removed:false};return dropContextPreview(id);}
+  const record=await harnessStateStore.get<ResultHandleRecord>('result',id);
+  if(!record||!await authorizeResultAccess(record.access))return {id,removed:false};
   await harnessStateStore.remove('result',id);return {id,removed:true};
 }
 

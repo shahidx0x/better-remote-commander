@@ -60,7 +60,9 @@ test('Code Mode keeps source text/hash and moves its cursor by the visible sourc
  const preview=projectAdaptiveToolResult('read_file',{content:[],structuredContent:{read:{next:{offset:20}}}},lines,true);
  assert.ok(preview.text.startsWith(lines.slice(0,1000)));
  assert.ok(!preview.text.includes('line 499'),'distant source tail must not be stitched onto an apparent contiguous page');
- assert.deepEqual(preview.structuredContent.read.next,{offset:20});
+ assert.equal(preview.structuredContent.read.next,null);
+ assert.equal(preview.structuredContent.pageContinuationBlocked,true);
+ assert.equal(preview.structuredContent.read.complete,false);
 });
 
 test('batched reads bound combined output and return cursors for unseen files',async()=>{

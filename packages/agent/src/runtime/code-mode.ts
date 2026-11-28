@@ -14,6 +14,7 @@ import type { ToolResult } from 'brc-shared';
 import type { ToolDefinition } from '../core/tool-definitions.js';
 import { AgentError, failure } from './errors.js';
 import { getCallContext, withCallContext } from '../context.js';
+import {configManager} from '../core/config-manager.js';
 import {
   beginDurableExecution,durablePrepareStep,durableSettleStep,finishDurableExecution,canBatchReadCheckpoint,
   durableNamedStepGet,durableNamedStepSave,
@@ -44,7 +45,7 @@ import {compactModelState} from './model-state-compression.js';
 import {SourceObservationLedger} from './stale-source-guard.js';
 import {measureAsync,recordDuration} from './agent-performance.js';
 import {checkpointRecoveryCapsule,latestRecoveryCapsule,type RecoveryStatus} from './recovery-capsule.js';
-import {adaptiveToolBudget,projectAdaptiveToolResult,adaptiveFinalText,compactStructured} from './adaptive-result-budget.js';
+import {adaptiveToolBudget,projectAdaptiveToolResult,adaptiveFinalText,compactStructured,blockPageAdvance,safeUtf16End} from './adaptive-result-budget.js';
 import {getVerificationEvidence,isTrackedMutation,completedVerification} from './verification-evidence.js';
 import {SpecialistRoutingPolicy,specialistPolicyStatus} from './specialist-policy.js';
 import {codeModeHelp} from './code-mode-help.js';
@@ -59,7 +60,7 @@ type Step = {tool:string;outcome:'ok'|'error'|'pending'|'uncertain';durationMs:n
 type WorkerMessage =
   |{type:'rpc';id:number;request:RpcRequest}
   |{type:'done';value:unknown}
-  |{type:'error';message:string};
+  |{type:'error';message:string;diagnostic?:{phase:'compile'|'runtime';name?:string;line?:number;column?:number}};
 
 export const CodeModeArgsSchema=z.object({
   source:z.string().min(1).max(50_000).describe(
@@ -338,9 +339,11 @@ async function toolReply(result:ToolResult,label:string,memo?:WorkflowResultMemo
     (!!handle||textContent.length>budget.textBudget||textContent.length>MAX_TOOL_TEXT);
   if(truncated)value.outputTruncated=true;
   if(limited(value,MAX_TOOL_RESPONSE).length>=MAX_TOOL_RESPONSE){
-    value={text:projected.text.slice(0,MAX_SOURCE_OUTPUT),
+    const clippedMeta=compactStructured(projected.structuredContent,label);
+    const pageUnsafe=/^(?:read_file|read_multiple_files|read_code_ranges|read_code_context)$/.test(label);
+    value={text:projected.text.slice(0,safeUtf16End(projected.text,Math.min(MAX_SOURCE_OUTPUT,projected.text.length))),
       isError:!!result.isError,pending:result.structuredContent?.pending===true,
-      ...(projected.structuredContent?{structuredContent:compactStructured(projected.structuredContent,label)}:{}),
+      ...(clippedMeta?{structuredContent:pageUnsafe?blockPageAdvance(clippedMeta):clippedMeta}:{}),
       outputTruncated:true,mediaOmitted,resultBudget:{textChars:MAX_SOURCE_OUTPUT,adaptive:true},
       ...(handle?{resultHandle:handle}:{}),
       note:handle
@@ -356,6 +359,11 @@ export async function executeCodeMode(
   executor:Executor,outerSignal?:AbortSignal,
 ):Promise<ToolResult>{
   if(outerSignal?.aborted)return blocked('CODE_MODE_CANCELLED','The caller cancelled the workflow before it started.');
+  const accessParent=getCallContext();
+  if(accessParent?.resultAccessStamp===undefined){
+    await configManager.init();
+    return withCallContext({...accessParent??{id:randomUUID(),remote:false,client:null},resultAccessStamp:configManager.resultAccessStamp()},()=>executeCodeMode(input,catalog,executor,outerSignal));
+  }
   input={...input,source:normalizeCodeModeSource(input.source)};
   const parent=getCallContext();
   const workflowId=randomUUID();
@@ -1392,8 +1400,15 @@ export async function executeCodeMode(
           out.structuredContent={...out.structuredContent,executionId:execution.id,traceId:trace.record.id,resumed};
           const causeCode=bridgeFailures.get(message.message.slice(0,900));
           if(!causeCode){
-            const diagnostic=scriptDiagnostic(message.message);
+            const guest=message.diagnostic;
+            const diagnostic=guest?.phase==='compile'&&guest.name==='SyntaxError'?scriptDiagnostic('syntax error'):scriptDiagnostic(message.message);
             out.structuredContent.scriptDiagnostic=diagnostic.kind;
+            if(guest){
+              out.structuredContent.scriptPhase=guest.phase;
+              if(guest.name)out.structuredContent.scriptErrorName=guest.name;
+              if(guest.line!==undefined)out.structuredContent.scriptLocation={line:guest.line,...(guest.column!==undefined?{column:guest.column}:{}),scope:'inline workflow'};
+              if(guest.phase==='compile')out.structuredContent.noCallsStarted=true;
+            }
             out.structuredContent.recovery={automaticRetry:false,suggestion:diagnostic.suggestion,...(steps.length?{lastCompletedTool:steps.at(-1)?.tool}:{})};
             out.content.push({type:'text',text:'SCRIPT RECOVERY: '+diagnostic.suggestion});
           }

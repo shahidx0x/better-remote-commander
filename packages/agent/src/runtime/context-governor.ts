@@ -9,7 +9,7 @@ const BATCH=new Set(['read_multiple_files','read_code_ranges','read_code_context
 const COMMAND=new Set(['run_command','get_job','start_process','read_process_output','interact_with_process','run_project_checks','verify_project']);
 const MUTATION=new Set(['write_file','edit_block','edit_files','edit_code_ranges','replace_symbol','apply_patch','create_directory','move_file','delete_file','git_stage','git_commit','git_push','spawn_job','cancel_job']);
 const SEARCH=/(?:search|symbol|reference|code_graph|project_map|lsp|semantic|list_directory|git_diff)/;
-const stats={inspected:0,compacted:0,originalBytes:0,deliveredBytes:0,avoidedBytes:0,criticalOverrides:0,previewUnavailable:0,mediaBypassed:0,serializationFailures:0};
+const stats={inspected:0,compacted:0,originalBytes:0,deliveredBytes:0,avoidedBytes:0,criticalOverrides:0,previewUnavailable:0,mediaBypassed:0,serializationFailures:0,pageSafetyOverrides:0};
 export const contextGovernorEnabled=()=>process.env.BRC_CONTEXT_BUDGET!=='0'&&!['legacy','0'].includes(process.env.BRC_RESULT_TEXT_MODE??'');
 const size=(v:unknown)=>Buffer.byteLength(JSON.stringify(v)??'null','utf8');
 function cap(){
@@ -34,7 +34,7 @@ export function governedInputArgs(tool:string,args:Record<string,unknown>){
  const defaults:Record<string,number>={read_file:4000,read_code_file:4000,read_multiple_files:10000,read_code_ranges:10000,project_context:10000};
  const n=defaults[tool];return n?{...args,maxChars:n}:args;
 }
-const ESSENTIAL=new Set(('error recovery executionOutcome mutationReceipt mutationChain verificationEvidence rollbackSnapshotId rollbackSnapshotIds automaticRetry callId tool status outcome state isError pending pendingJobs jobId jobIds group sessionId pid processRunning exitCode passed failed total changed dryRun writeCommitted committed alreadyApplied autoRebasedFromStaleHash path root sha256 currentSha256 sourceSha256 beforeSha256 afterSha256 beforeHash afterHash expected_sha256 expectedBefore afterDigest id operationId executionId traceId workflowId resumed allCallsSucceeded executionCompleted completedCalls completedSteps retries replayedSteps unawaitedCallsDrained partial truncated outputTruncated resultUnavailable notModified offset length startCharOffset totalChars totalLines charOffset charLength nextCharOffset sizeBytes moreLines hasMore nextOffset nextCursor cursor byteOffset nextByteOffset step_offset nextStepOffset stepLimit stepOffset stepLimitApplied read batch next continuation resultHandle contextHandle resultBudget commandFailureKind scriptDiagnostic found deliveryToRelayConfirmed sideEffectsPossible recoveredUncertain uncertainty index errorCode durationMs noCallsStarted mode characterTruncated hasMoreLines completed cancelled cancelRequested elapsedMs startedAt settledAt found scanIncomplete actualReplacements failedFileIndex failedEditIndex candidateLines anchorStartLine currentAnchor diagnostic').split(' '));
+const ESSENTIAL=new Set(('error recovery executionOutcome mutationReceipt mutationChain verificationEvidence rollbackSnapshotId rollbackSnapshotIds automaticRetry callId tool status outcome state isError pending pendingJobs jobId jobIds group sessionId pid processRunning exitCode passed failed total changed dryRun writeCommitted committed alreadyApplied autoRebasedFromStaleHash path root sha256 currentSha256 sourceSha256 beforeSha256 afterSha256 beforeHash afterHash expected_sha256 expectedBefore afterDigest id operationId executionId traceId workflowId resumed allCallsSucceeded executionCompleted completedCalls completedSteps retries replayedSteps unawaitedCallsDrained partial truncated outputTruncated resultUnavailable notModified offset length startCharOffset totalChars totalLines charOffset charLength nextCharOffset sizeBytes moreLines hasMore nextOffset nextCursor cursor byteOffset nextByteOffset step_offset nextStepOffset stepLimit stepOffset stepLimitApplied read batch next continuation resultHandle contextHandle resultBudget commandFailureKind scriptDiagnostic scriptLocation scriptPhase scriptErrorName pageContinuationBlocked found deliveryToRelayConfirmed sideEffectsPossible recoveredUncertain uncertainty index errorCode durationMs noCallsStarted mode characterTruncated hasMoreLines completed cancelled cancelRequested elapsedMs startedAt settledAt found scanIncomplete actualReplacements failedFileIndex failedEditIndex candidateLines anchorStartLine currentAnchor diagnostic').split(' '));
 const CONTAINERS=new Set(['files','steps','results','jobs','changes','codeMode','modelState','result','operations','checks','receipts','verification','entries','resourceDiagnostics']);
 const own=(v:unknown):v is Record<string,unknown>=>!!v&&typeof v==='object'&&!Array.isArray(v);
 /** Copy only evidence/continuation fields from known structured envelopes.
@@ -82,11 +82,23 @@ function sourcePrefix(meta:Record<string,unknown>,n:number){
  if(typeof start!=='number'||typeof meta.path!=='string')return undefined;
  // The native offset is UTF-16. Do not advance across an unseen suffix.
  if(n>0&&n<source.length&&/[\uD800-\uDBFF]/.test(source[n-1])&&/[\uDC00-\uDFFF]/.test(source[n]))n--;
- const next=start+n,out={...meta,text:source.slice(0,n),truncated:true,outputTruncated:true,nextCharOffset:next,
+ if(n<=0)return undefined;
+ const next=start+n,out={...meta,text:source.slice(0,n),truncated:true,characterTruncated:true,outputTruncated:true,nextCharOffset:next,
   next:{tool:'read_code_file',args:{path:meta.path,charOffset:next,charLength:4000}}};
  delete (out as Record<string,unknown>).receipt;
  if(meta.mode==='characters')(out as Record<string,unknown>).charLength=n;
  return out;
+}
+function hasPageCursor(value:unknown){
+ const stack=[value];let visited=0;
+ while(stack.length){const item=stack.pop();if(++visited>4096)return true;
+  if(Array.isArray(item)){for(const x of item)if(x&&typeof x==='object')stack.push(x);}
+  else if(own(item)){for(const [key,x]of Object.entries(item)){
+   if(['read','batch','nextOffset','nextCursor','nextCharOffset','nextByteOffset','nextStepOffset','nextPage','continuations'].includes(key))return true;
+   if(x&&typeof x==='object')stack.push(x);
+  }}
+ }
+ return false;
 }
 const mayRetain=(tool:string)=>!/config|credential|pairing|plugin|auth|token/i.test(tool);
 /** Return the already-serialized result for single-pass normal delivery.
@@ -106,6 +118,13 @@ export function governResultJson(tool:string,args:Record<string,unknown>,result:
  // toJSON multiple times, and projection works on a plain wire snapshot.
  let full:ToolResult;try{full=JSON.parse(original) as ToolResult;}catch{return finish(original);}
  const sc=own(full.structuredContent)?full.structuredContent:{};
+ // Native paginated text and its cursor are a single contract. Only the
+ // exact code-file prefix has a verified character continuation rewrite.
+ // A soft context budget must not skip part of a page or its final lines.
+ if(tool!=='read_code_file'&&tool!=='code_mode'&&!result.isError&&
+   (['read_file','read_multiple_files','read_code_ranges','read_code_context','read_symbol'].includes(tool)||hasPageCursor(sc))&&!MUTATION.has(tool)){
+  stats.pageSafetyOverrides++;return finish(original);
+ }
  const critical=(evidence(sc)??{}) as Record<string,unknown>;
  // Active operation IDs and cancellation state are a control-plane API,
  // not optional diagnostics. Keep them even when many calls are active.
@@ -120,11 +139,14 @@ export function governResultJson(tool:string,args:Record<string,unknown>,result:
     ...(typeof r.lowResourceMode==='boolean'?{lowResourceMode:r.lowResourceMode}:{})};
   }
  }
+ // Do not expose a nested return value's cursor without its complete data.
+ if(tool==='code_mode'&&hasPageCursor(sc.result))delete critical.result;
  // Receipts prove a particular full page. Only preserve a notModified
  // acknowledgement or a complete, unaltered structured source page.
  if(sc.notModified===true&&typeof sc.receipt==='string')critical.receipt=sc.receipt;
  const preview=mayRetain(tool)?retainContextPreview(full,tool,originalBytes):null;
  if(!preview)stats.previewUnavailable++;
+ if(tool==='code_mode'&&hasPageCursor(sc.result)&&!preview){stats.pageSafetyOverrides++;return finish(original);}
  const context:Record<string,unknown>={limited:true,limitBytes:limit,originalBytes,
   omittedDetails:true,automaticRetry:false,
   ...(preview?{previewId:preview.id,volatile:true,expiresAt:preview.expiresAt,redacted:preview.redacted}:{}),
@@ -138,6 +160,7 @@ export function governResultJson(tool:string,args:Record<string,unknown>,result:
  const fits=()=>Buffer.byteLength(encode(),'utf8')<=limit;
  // Critical safety metadata may legitimately exceed a small per-tool cap.
  if(!fits()){
+  if(tool==='read_code_file'&&typeof sc.text==='string'){if(preview)dropContextPreview(preview.id);stats.pageSafetyOverrides++;return finish(original);}
   context.criticalSafetyOverride=true;stats.criticalOverrides++;
  }else{
   // First try the exact original structured payload (no invented fields).
@@ -151,12 +174,12 @@ export function governResultJson(tool:string,args:Record<string,unknown>,result:
     let lo=0,hi=sc.text.length,best:Record<string,unknown>|undefined;
     while(lo<=hi){
      const n=(lo+hi)>>>1,part=sourcePrefix(sc,n);
-     if(!part)break;
+     if(!part){lo=n+1;continue;}
      out.structuredContent={...part,outputTruncated:true,contextBudget:context,...(preview&&!sc.resultHandle?{resultHandle:preview}:{})};
      if(fits()){best=out.structuredContent;lo=n+1;}else hi=n-1;
     }
     if(best){meta=best;out.structuredContent=meta;}
-    else out.structuredContent=meta;
+    else{if(preview)dropContextPreview(preview.id);stats.pageSafetyOverrides++;return finish(original);}
    }else{
     // Prefer the workflow return value and useful small named fields.
     const ordered=['result','modelState','contextGovernor','performance','resourceDiagnostics','steps','files','results','matches','jobs','text','output',...Object.keys(sc)];

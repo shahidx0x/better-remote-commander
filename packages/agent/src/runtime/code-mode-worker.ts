@@ -43,6 +43,21 @@ function rpc(request:RpcRequest):Promise<RpcReply>{
   });
 }
 
+type GuestDiagnostic={phase:'compile'|'runtime';name?:string;line?:number;column?:number};
+class GuestError extends Error{constructor(message:string,readonly diagnostic:GuestDiagnostic){super(message);}}
+function guestError(detail:unknown,phase:GuestDiagnostic['phase'],sourceStartLine:number):GuestError{
+ const d=detail&&typeof detail==='object'?detail as Record<string,unknown>:{};
+ const message=typeof detail==='string'?detail:typeof d.message==='string'?d.message:'Sandbox '+phase+' failed.';
+ const diagnostic:GuestDiagnostic={phase};
+ if(typeof d.name==='string'&&/^[A-Za-z]+Error$/.test(d.name))diagnostic.name=d.name;
+ // Only map locations explicitly identified by QuickJS as the inline
+ // workflow. Never guess a file-backed script's line from its call site.
+ const stack=typeof d.stack==='string'?d.stack.slice(0,4000):'';
+ const match=/\bbrc-code-mode\.js:(\d+)(?::(\d+))?\b/.exec(stack);
+ if(match){const line=Number(match[1])-sourceStartLine+1;
+  if(line>=1&&line<=input.source.split('\n').length){diagnostic.line=line;if(match[2])diagnostic.column=Number(match[2]);}}
+ return new GuestError(message.slice(0,900),diagnostic);
+}
 function safeError(error:unknown):string{
   const value=error instanceof Error?error.message:String(error);
   return value.slice(0,900);
@@ -180,14 +195,15 @@ async function execute():Promise<unknown>{
 
     // Compatibility with hosts that emit results via text(). Explicit return
     // values retain their existing meaning; otherwise return bounded emissions.
-    const program='(async function(){\n"use strict";\n'+prelude+
-      '\nconst __brcValue = await (async function(){\n'+input.source+'\n})();\n'+
+    const prefix='(async function(){\n"use strict";\n'+prelude+'\nconst __brcValue = await (async function(){\n';
+    const sourceStartLine=prefix.split('\n').length;
+    const program=prefix+input.source+'\n})();\n'+
       'return __brcValue !== undefined ? __brcValue : __brcOutput.length === 1 ? __brcOutput[0] : __brcOutput.length ? __brcOutput : undefined;\n})()';
     const evaluation=vm.evalCode(program,'brc-code-mode.js');
     if(evaluation.error){
       const detail=vm.dump(evaluation.error) as {message?:unknown}|string;
       evaluation.error.dispose();
-      throw new Error(typeof detail==='string'?detail:String(detail?.message??'Sandbox evaluation failed.'));
+      throw guestError(detail,'compile',sourceStartLine);
     }
     const promiseHandle=evaluation.value;
     try{
@@ -214,7 +230,7 @@ async function execute():Promise<unknown>{
       if(settled.error){
         const detail=vm.dump(settled.error) as {message?:unknown}|string;
         settled.error.dispose();
-        throw new Error(typeof detail==='string'?detail:String(detail?.message??'Sandbox promise rejected.'));
+        throw guestError(detail,'runtime',sourceStartLine);
       }
       try{return {value:vm.dump(settled.value),unawaitedCalls:unawaited};}
       finally{settled.value.dispose();}
@@ -227,5 +243,5 @@ async function execute():Promise<unknown>{
 void execute().then(value=>{
   port.postMessage({type:'done',value});
 }).catch(error=>{
-  port.postMessage({type:'error',message:safeError(error)});
+  port.postMessage({type:'error',message:safeError(error),...(error instanceof GuestError?{diagnostic:error.diagnostic}:{})});
 });

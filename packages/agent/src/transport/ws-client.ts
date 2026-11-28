@@ -1,4 +1,6 @@
 import WebSocket from 'ws';
+import {randomUUID} from 'node:crypto';
+import {configManager} from '../core/config-manager.js';
 import os from 'node:os';
 import { DEFAULTS,BRC_PROTOCOL_VERSION,parseMessage,type AgentMessage,type RelayMessage,type CallMessage,type DeviceInfo,type ToolDefinition,type ToolResult } from 'brc-shared';
 import { withCallContext } from '../context.js';
@@ -39,6 +41,7 @@ export class WsClient {
  // do not occupy the ordinary tool slots or block status/job recovery.
  private codeModeCalls=new OperationScheduler(CODE_MODE_MAX_ADMITTED,CODE_MODE_MAX_ADMITTED);
  private seen=new Map<string,number>();
+ private resultConnections=new WeakMap<object,string>();
  private readonly log:NonNullable<WsClientOptions['log']>;
  private readonly plugins:PluginAdmin;
  private readonly spool:ResultSpool;
@@ -79,7 +82,7 @@ export class WsClient {
   ws.on('unexpected-response',(_req,res)=>{unauthorized=res.statusCode===401||res.statusCode===403;connectionHealth.record('socket_error',`HTTP_${res.statusCode??'UNKNOWN'}`);this.log('error',`Relay refused connection: HTTP ${res.statusCode}`);res.resume();ws.terminate();});
   ws.on('close',(code)=>{
    if(this.ws!==ws)return;
-   clearTimeout(this.pongTimer);clearInterval(this.probeTimer);this.replayPending.clear();this.ws=null;this.welcomed=false;
+   clearContextPreviews();clearTimeout(this.pongTimer);clearInterval(this.probeTimer);this.replayPending.clear();this.ws=null;this.welcomed=false;
    connectionHealth.record('disconnected',code,this.callsInFlight);
    this.scheduler.cancelAll('Relay disconnected; active operations are not automatically retried.');
    this.codeModeCalls.cancelAll('Relay disconnected; active operations are not automatically retried.');
@@ -138,6 +141,8 @@ export class WsClient {
   this.callsInFlight++;
   try {
   const received=performance.now();let executionStarted=received;
+  let connection=this.resultConnections.get(ws);if(!connection){connection=randomUUID();this.resultConnections.set(ws,connection);}
+  const accessContext={id:msg.id,client:msg.client??null,remote:true,resultConnection:connection,resultAccessStamp:configManager.resultAccessStamp()};
   let out:ToolResult,receipt:CallOutcomeRecord|null=null;
   // Read-only commands can safely be reissued as fresh reads after a
   // disconnect. Only potentially side-effecting calls need durable metadata.
@@ -156,7 +161,7 @@ export class WsClient {
    const deadline=Date.now()+timeout;
    const run=(signal?:AbortSignal)=>{
      executionStarted=performance.now();
-     return withCallContext({id:msg.id,client:msg.client??null,remote:true,signal,deadline},async()=>{
+     return withCallContext({...accessContext,signal,deadline},async()=>{
        if(maybeMutation)receipt=await beginCallOutcome(msg.id,msg.tool);
        if(signal?.aborted)throw signal.reason??new AgentError('CANCELLED','Remote call cancelled before execution.');
        return await this.opts.callTool(msg.tool,governedInputArgs(msg.tool,msg.args)) as ToolResult;
@@ -177,7 +182,7 @@ export class WsClient {
   // Only the outer delivered result is governed. Full outcomes have already
   // settled; nested tools and QuickJS input retain their existing contracts.
   let resultJson:string|undefined;
-  try{resultJson=governResultJson(msg.tool,msg.args,out);}catch{try{resultJson=JSON.stringify(out);}catch{/* hard frame fallback */}}
+  try{resultJson=withCallContext(accessContext,()=>governResultJson(msg.tool,msg.args,out));}catch{try{resultJson=JSON.stringify(out);}catch{/* hard frame fallback */}}
   const prepared=prepareEncodedResultFrame(msg.id,resultJson);
   if(msg.durable===true)await this.spool.saveEncoded(msg.id,msg.tool,prepared.resultJson);
   // Never route an old connection's result onto a new connection.

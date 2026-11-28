@@ -7,7 +7,21 @@ import {DEFAULT_READ_CHARS,DEFAULT_BATCH_READ_CHARS} from './read-budget.js';
 const ERROR=/\b(?:error|failed|failure|exception|fatal|panic|traceback|ts\d{3,5}|enoent|eacces|conflict)\b/i;
 const BUILD=/^(?:run_command|run_project_checks|verify_project|get_job|wait_jobs)$/;
 const SEARCH=/(?:search|symbol|reference|code_graph|lsp|semantic)/;
-const READ=/^(?:read_file|read_code_file|read_multiple_files|read_code_ranges)$/;
+const READ=/^(?:read_file|read_code_file|read_multiple_files|read_code_ranges|read_code_context)$/;
+export function safeUtf16End(text:string,end:number){
+ return end>0&&end<text.length&&/[\uD800-\uDBFF]/.test(text[end-1])&&/[\uDC00-\uDFFF]/.test(text[end])?end-1:end;
+}
+/** An omitted native page cannot safely advertise its original next cursor. */
+export function blockPageAdvance(meta:Record<string,unknown>|undefined){
+ if(!meta)return undefined;
+ const out={...meta,pageContinuationBlocked:true,outputTruncated:true};
+ const fields=out as Record<string,unknown>;
+ for(const key of ['next','nextOffset','nextCharOffset','nextCursor','nextByteOffset','nextStepOffset','nextPage','continuations','receipt'])delete fields[key];
+ if(fields.read&&typeof fields.read==='object')fields.read={...fields.read,next:null,complete:false,returnedLines:0,outputTruncated:true};
+ if(fields.batch&&typeof fields.batch==='object')fields.batch={...fields.batch,continuations:[],next:'Retrieve the omitted page or repeat the original read with a narrower range before advancing.',truncated:true};
+ fields.note='Page incomplete. Retrieve the original local result or request a smaller range of the same read; do not advance a native cursor.';
+ return fields;
+}
 function relevant(text:string,budget:number,isError:boolean,hasHandle=false){
  if(text.length<=budget)return text;
  // Preserve a bounded head/tail and prioritize diagnostics between them.
@@ -50,15 +64,16 @@ export function compactStructured(meta:Record<string,unknown>|undefined,tool='',
  if(tool==='read_code_file'&&typeof meta.text==='string'){
   // Source text is part of this tool's API, not expendable display metadata.
   // Keep a contiguous prefix and advance by that prefix, never an unseen tail.
-  out.text=meta.text.slice(0,sourceBudget);
-  if(meta.text.length<=sourceBudget&&typeof meta.receipt==='string')out.receipt=meta.receipt;
-  if(meta.text.length>sourceBudget){
-   out.truncated=true;out.outputTruncated=true;
+  const n=safeUtf16End(meta.text,Math.min(meta.text.length,sourceBudget));
+  out.text=meta.text.slice(0,n);
+  if(meta.text.length===n&&typeof meta.receipt==='string')out.receipt=meta.receipt;
+  if(meta.text.length>n){
+   out.truncated=true;out.characterTruncated=true;out.outputTruncated=true;
    const start=meta.mode==='characters'?meta.charOffset:meta.startCharOffset;
    if(typeof start==='number'&&typeof meta.path==='string'){
-    out.nextCharOffset=start+sourceBudget;
+    out.nextCharOffset=start+n;
     out.next={tool:'read_code_file',args:{path:meta.path,charOffset:out.nextCharOffset,charLength:sourceBudget}};
-    if(meta.mode==='characters')out.charLength=sourceBudget;
+    if(meta.mode==='characters')out.charLength=n;
    }
   }
  }
@@ -71,6 +86,8 @@ export function compactStructured(meta:Record<string,unknown>|undefined,tool='',
   bounded[key]=value;chars+=size;
  }
  if(omitted.length){delete bounded.receipt;bounded.omittedStructuredFields=omitted;bounded.outputTruncated=true;}
+ if(tool==='read_code_file'&&typeof meta.text==='string'&&(typeof bounded.text!=='string'||(bounded.text.length===0&&meta.text.length>0)))return blockPageAdvance(bounded);
+ if(READ.test(tool)&&omitted.some(k=>['files','read','batch','text','next','nextCharOffset'].includes(k)))return blockPageAdvance(bounded);
  return Object.keys(bounded).length?bounded:undefined;
 }
 export function adaptiveToolBudget(tool:string,result:ToolResult){
@@ -90,13 +107,15 @@ export function projectAdaptiveToolResult(tool:string,result:ToolResult,text:str
     structuredContent:meta,budget:b};
  }
  const selected=READ.test(tool)&&text.length>b.textBudget
-   ?text.slice(0,b.textBudget)+(hasHandle
+   ?text.slice(0,safeUtf16End(text,b.textBudget))+(hasHandle
      ?'\n[OUTPUT TRUNCATED: contiguous prefix only. Retrieve the full local resultHandle or follow source pagination before deriving edits.]'
      :'\n[OUTPUT TRUNCATED: contiguous prefix only. Follow source pagination or request a narrower range before deriving edits.]')
    :relevant(text,b.textBudget,b.isError,hasHandle);
  // A complete small result must retain its documented structured fields.
- if(!hasHandle)return {text:selected,structuredContent:result.structuredContent,budget:b};
- return {text:selected,structuredContent:compactStructured(result.structuredContent,tool),budget:b};
+ const paged=READ.test(tool)&&text.length>b.textBudget;
+ if(!hasHandle)return {text:selected,structuredContent:paged?blockPageAdvance(result.structuredContent):result.structuredContent,budget:b};
+ const meta=compactStructured(result.structuredContent,tool);
+ return {text:selected,structuredContent:paged?blockPageAdvance(meta):meta,budget:b};
 }
 export function adaptiveFinalText(text:string,budget=18_000){
  return relevant(text,budget,false,true);

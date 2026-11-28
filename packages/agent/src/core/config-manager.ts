@@ -1,4 +1,5 @@
 import fs from 'fs/promises';
+import {createHash,randomUUID} from 'node:crypto';
 import path from 'path';
 import { existsSync, watch, type FSWatcher } from 'fs';
 import { mkdir } from 'fs/promises';
@@ -60,6 +61,47 @@ class ConfigManager {
   private pendingMutations: Array<(config: ServerConfig) => void> = [];
   private watcher: FSWatcher | null = null;
   private reloadTimer: NodeJS.Timeout | null = null;
+  private readonly resultBoot=randomUUID();
+  private resultPolicy:string|undefined;
+  private resultPolicyEpoch=0;
+
+  private policyDigest(config:ServerConfig){
+    // These are the agent's local command and filesystem authorization keys.
+    const dirs=config.allowedDirectories,blocked=config.blockedCommands;
+    if(!Array.isArray(dirs)||!dirs.every(x=>typeof x==='string')||
+       (blocked!==undefined&&(!Array.isArray(blocked)||!blocked.every(x=>typeof x==='string'))))return undefined;
+    return createHash('sha256').update(JSON.stringify([dirs,blocked??[]])).digest('hex');
+  }
+  private observeResultPolicy(){
+    const digest=this.policyDigest(this.config);
+    if(digest!==this.resultPolicy){this.resultPolicy=digest;this.resultPolicyEpoch++;}
+  }
+  resultAccessStamp():string|null{
+    if(!this.initialized)return null;
+    this.observeResultPolicy();
+    return this.resultPolicy?this.resultBoot+':'+this.resultPolicyEpoch+':'+this.resultPolicy:null;
+  }
+  /** Re-check the saved authorization policy at retrieval, including external
+   * edits that have not reached the watcher yet. No secret/config contents are
+   * returned, and an unreadable or changing policy fails closed. */
+  async verifyResultAccessStamp(stamp:string):Promise<boolean>{
+    if(this.resultAccessStamp()!==stamp)return false;
+    let fd:Awaited<ReturnType<typeof fs.open>>|undefined;
+    try{
+      const sig=(s:import('node:fs').Stats)=>[s.dev,s.ino,s.size,s.mtimeMs,s.ctimeMs,s.birthtimeMs].join(':');
+      const before=await fs.lstat(this.configPath);
+      if(!before.isFile()||before.isSymbolicLink()||before.size>2*1024*1024)throw Error('unavailable');
+      fd=await fs.open(this.configPath,'r');const identity=sig(before);
+      if(sig(await fd.stat())!==identity)throw Error('changed');
+      const buf=Buffer.alloc(before.size+1);let n=0;
+      while(n<buf.length){const r=await fd.read(buf,n,buf.length-n,n);if(!r.bytesRead)break;n+=r.bytesRead;}
+      if(n!==before.size||sig(await fd.stat())!==identity||sig(await fs.lstat(this.configPath))!==identity)throw Error('changed');
+      const digest=this.policyDigest(JSON.parse(buf.subarray(0,n).toString('utf8')));
+      if(!digest||digest!==this.resultPolicy)throw Error('changed');
+      return this.resultAccessStamp()===stamp;
+    }catch{this.resultPolicyEpoch++;return false;}
+    finally{await fd?.close().catch(()=>{});}
+  }
 
   constructor() {
     // Get user's home directory
@@ -107,12 +149,12 @@ class ConfigManager {
 
       this.config['version'] = VERSION;
       this.initialized = true;
-      this.startConfigWatcher();
+      this.observeResultPolicy();this.startConfigWatcher();
     } catch (error) {
       console.error('Failed to initialize config:', error);
       this.config = this.getDefaultConfig();
       this.initialized = true;
-      this.startConfigWatcher();
+      this.observeResultPolicy();this.startConfigWatcher();
     }
   }
 
@@ -244,7 +286,7 @@ class ConfigManager {
       }
       mutate(latest, existed);
       await this.writeConfigAtomically(latest);
-      this.config = { ...latest, version: VERSION };
+      this.config = { ...latest, version: VERSION };this.observeResultPolicy();
       return latest;
     } finally {
       try {
@@ -346,8 +388,9 @@ class ConfigManager {
       const latest = await this.readConfigFromDisk();
       for (const mutate of this.pendingMutations) mutate(latest);
       latest['version'] = VERSION;
-      this.config = latest;
+      this.config = latest;this.observeResultPolicy();
     } catch (error: any) {
+      this.resultPolicyEpoch++;
       if (error?.code !== 'ENOENT') console.error('Failed to reload config:', error);
     }
   }

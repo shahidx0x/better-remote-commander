@@ -4,23 +4,24 @@
  */
 import {randomUUID} from 'node:crypto';
 import os from 'node:os';
+import {captureResultAccess,sameResultAccess,authorizeResultAccess,type ResultAccess} from './result-access.js';
 const MAX_BYTES=8*1024*1024,MAX_RECORD=1024*1024,MAX_ENTRIES=24,TTL=10*60_000;
 export interface ContextPreviewRecord{
  version:1;id:string;label:string;createdAt:number;touchedAt:number;bytes:number;
  originalBytes:number;partial:boolean;text:string;volatile:true;redacted:boolean;expiresAt:number;
 }
-type Entry={record:ContextPreviewRecord;estimate:number;home:string};
+type Entry={record:ContextPreviewRecord;estimate:number;home:string;access:ResultAccess};
 const rows=new Map<string,Entry>();
-let estimatedBytes=0,stored=0,evicted=0,hits=0,misses=0;
+let estimatedBytes=0,stored=0,evicted=0,hits=0,misses=0,denied=0;
 const home=()=>process.env.BRC_HOME??'';
 function remove(id:string){const row=rows.get(id);if(row){estimatedBytes-=row.estimate;rows.delete(id);evicted++;}}
 export function pruneContextPreviews(now=Date.now(),all=false){
  for(const [id,row]of rows)if(all||row.home!==home()||now>=row.record.expiresAt)remove(id);
 }
 export function clearContextPreviews(){pruneContextPreviews(Date.now(),true);}
-export function contextPreviewStatus(){return {entries:rows.size,estimatedBytes,maxBytes:MAX_BYTES,maxRecordBytes:MAX_RECORD,maxEntries:MAX_ENTRIES,ttlMs:TTL,stored,evicted,hits,misses,persistent:false};}
+export function contextPreviewStatus(){return {entries:rows.size,estimatedBytes,maxBytes:MAX_BYTES,maxRecordBytes:MAX_RECORD,maxEntries:MAX_ENTRIES,ttlMs:TTL,stored,evicted,hits,misses,denied,persistent:false};}
 export function retainContextPreview(value:unknown,label:string,originalBytes:number){
- pruneContextPreviews();
+ pruneContextPreviews();const access=captureResultAccess();if(!access)return null;
  if(originalBytes>2*MAX_RECORD||os.freemem()<768*1024*1024)return null;
  let redacted=false,text:string;
  try{
@@ -45,13 +46,19 @@ export function retainContextPreview(value:unknown,label:string,originalBytes:nu
  const id='ctx-'+randomUUID().replaceAll('-',''),now=Date.now();
  const record:ContextPreviewRecord={version:1,id,label:label.slice(0,100),createdAt:now,touchedAt:now,bytes,originalBytes,
   partial:redacted,text,volatile:true,redacted,expiresAt:now+TTL};
- rows.set(id,{record,estimate,home:home()});estimatedBytes+=estimate;stored++;
+ rows.set(id,{record,estimate,home:home(),access});estimatedBytes+=estimate;stored++;
  return {id,label:record.label,bytes,originalBytes,partial:record.partial,volatile:true,redacted,expiresAt:record.expiresAt,local:true,
   note:'Bounded result snapshot, not fresh source or mutation authority; secret-like fields may be redacted.'};
 }
 export function getContextPreview(id:string){
  pruneContextPreviews();
  const row=rows.get(id);if(!row){misses++;return null;}
+ if(!sameResultAccess(row.access)){denied++;return null;}
  hits++;rows.delete(id);rows.set(id,row);return row.record;
 }
-export function dropContextPreview(id:string){remove(id);return {id,removed:true};}
+export async function readAuthorizedContextPreview(id:string){
+ const row=rows.get(id);if(!row||!getContextPreview(id))return null;
+ if(!await authorizeResultAccess(row.access)){denied++;return null;}
+ return rows.get(id)===row?row.record:null;
+}
+export function dropContextPreview(id:string){const row=rows.get(id);const removed=!!row&&sameResultAccess(row.access);if(removed)remove(id);return {id,removed};}
