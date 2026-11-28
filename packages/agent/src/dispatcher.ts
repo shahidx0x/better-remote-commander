@@ -333,6 +333,22 @@ export async function callTool(name: string, args: Args): Promise<ToolResult> {
             structuredContent:{...response.structuredContent,autoRebasedFromStaleHash:true}};
         });
       }
+      // Only direct native source reads share execution, never commands,
+      // mutable status or output cursors. Each subscriber independently
+      // validates the path before joining and before receiving its result.
+      // A distinct namespace avoids joining Code Mode's different result type.
+      if(!parent.depth&&name==='read_code_file'&&typeof args.path==='string'&&process.env.BRC_DIRECT_READ_COALESCE!=='0'){
+        const original=args.path,canonical=await validatePath(original).catch(()=>undefined);
+        // Preserve native missing-file and permission recovery diagnostics.
+        if(!canonical)return await handler!(args) as ToolResult;
+        const same=(a:string,b:string)=>process.platform==='win32'?a.toLowerCase()===b.toLowerCase():a===b;
+        const callArgs={...args,path:canonical};
+        const shared=await readOnlyCoalescer.run(name,callArgs,parent.signal,
+          signal=>withCallContext({...parent,signal},async()=>await handler!(callArgs) as ToolResult),'direct-native');
+        checkCancelled();
+        if(!shared.value.isError&&!same(await validatePath(original),canonical))throw new AgentError('FILE_CHANGED','Source path changed during shared read; request a fresh read.');
+        return shared.value;
+      }
       return await handler!(args) as ToolResult;
     };
     const kind=executionKindForTool(name);

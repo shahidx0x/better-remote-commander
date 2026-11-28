@@ -24,7 +24,7 @@ import {ContextReceiptSchema,sourcePageReceipt} from '../runtime/context-reuse.j
 import {recoverEditAnchor} from '../runtime/edit-recovery.js';
 import {agentPerformanceStatus} from '../runtime/agent-performance.js';
 import {readOnlyCoalescer} from '../runtime/read-only-coalescer.js';
-import {jobReuseStatus} from './jobs.js';
+import {jobReuseStatus,jobHistoryPerformance} from './jobs.js';
 import {harnessStateStore,semanticCacheStore} from '../runtime/bounded-local-store.js';
 import {sourcePageCacheGet,sourcePageCachePut,sourcePageCacheStatus} from '../runtime/source-page-cache.js';
 import {sensitive} from '../runtime/workspace.js';
@@ -288,7 +288,7 @@ export const CODING_TOOL_HANDLERS:Record<string,(args:Record<string,unknown>)=>P
     // A call's durable metadata is queried separately from the large live
     // diagnostics. This never replays an execution or returns old tool output.
     if(a.lookupCallId)return result({...await lookupCallOutcome(a.lookupCallId)});
-    if(a.performanceOnly){const reuse=readOnlyCoalescer.status();return result({performance:agentPerformanceStatus(),reuse:{readStarted:reuse.started,readJoined:reuse.joined,bypassedForMutation:reuse.bypassedForMutation,jobs:jobReuseStatus()},recovery:recoveryCheckpointPerformance(),verification:verificationPerformanceStatus(),preflight:projectPreflightStatus(),storage:{harness:harnessStateStore.telemetry(),semantic:semanticCacheStore.telemetry()},sourcePageCache:sourcePageCacheStatus()});}
+    if(a.performanceOnly){const reuse=readOnlyCoalescer.status();return result({performance:agentPerformanceStatus(),reuse:{readStarted:reuse.started,readJoined:reuse.joined,bypassedForMutation:reuse.bypassedForMutation,jobs:jobReuseStatus()},recovery:recoveryCheckpointPerformance(),verification:verificationPerformanceStatus(),preflight:projectPreflightStatus(),storage:{harness:harnessStateStore.telemetry(),semantic:semanticCacheStore.telemetry(),jobs:jobHistoryPerformance()},sourcePageCache:sourcePageCacheStatus()});}
     return result({callOutcomes:callOutcomeStatus(),operations:operationStatus(),latency:activity.metrics(),executionKernel:executionKernelStatus(),loopGuard:repeatFailureGuard.status(),workerPlanCheckpoints:workerPlanCheckpointStatus(),commandEnvironment:commandEnvironmentStatus(),sourceObservations:sourceObservationStatus(),sourcePageCache:sourcePageCacheStatus(),performance:agentPerformanceStatus(),resultPresentation:resultPresentationStatus(),responseWire:resultFrameTelemetry(),resourceLanes:{cpu:commandCpuAdmission.status(),searchIo:searchIoAdmission.status(),pluginStartup:pluginStartupAdmission.status()},commandCpuBudget:commandCpuAdmission.status(),
     managedActivity:{terminalSessions:terminalManager.listActiveSessions().length,
       ripgrepProcesses:searchManager.getActiveSessionCount(),

@@ -96,7 +96,7 @@ export async function checkpointRecoveryCapsule(input:CapsuleInput){
    return {...body,createdAt:previous.createdAt,updatedAt:previous.updatedAt} as RecoveryCapsule;
   }
   const row={...body,createdAt:previous?.createdAt??now,updatedAt:now} as RecoveryCapsule;
-  const published=await harnessStateStore.put('recovery',row.id,row,{keep:MAX});
+  const published=await harnessStateStore.put('recovery',row.id,row,{keep:MAX,expectedRevision:previous?.signature??null});
   remember(row,published.metadata,digest);
   return row;
  });

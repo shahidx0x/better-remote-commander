@@ -13,8 +13,8 @@ import {sharedProjectManifest} from './project-manifest.js';
 import {clearSourcePageCache,sourcePageCacheStatus} from './source-page-cache.js';
 import {clearSemanticHotIndex,semanticHotBytes} from './semantic-project-search.js';
 import {clearRecoveryMetadataCache,recoveryCheckpointPerformance} from './recovery-capsule.js';
-import {harnessStateStore,semanticCacheStore} from './bounded-local-store.js';
-const clearAccounting=()=>{harnessStateStore.clearAccounting();semanticCacheStore.clearAccounting();};
+import {harnessStateStore,semanticCacheStore,jobHistoryStore} from './bounded-local-store.js';
+const clearAccounting=()=>{harnessStateStore.clearAccounting();semanticCacheStore.clearAccounting();jobHistoryStore.clearAccounting();};
 import {sweepOperationalRetention,operationalRetentionStatus} from './operational-retention.js';
 export const CONTEXT_CACHE_BUDGET = 128 * 1024 * 1024;
 let timer: NodeJS.Timeout | undefined, idleTimer: NodeJS.Timeout | undefined;
@@ -54,7 +54,7 @@ export function markToolFinished(): void {
 export function cacheStatus() {
     const graphs = codeGraph.status(), files = projectIndex.status(), parser = codeCacheStatus();
     const workers = workerCoordinator.stats();
-    const estimated = workers.estimatedRetainedBytes + parser.bytes + graphs.reduce((n, g) => n + g.metadataBytes * 2 + g.nodes * 512, 0) + files.reduce((n, f) => n + f.memoryBytes, 0) + sharedProjectManifest.status().retainedBytes + sourcePageCacheStatus().estimatedBytes + semanticHotBytes() + recoveryCheckpointPerformance().estimatedMetadataBytes + harnessStateStore.telemetry().accounting.estimatedBytes + semanticCacheStore.telemetry().accounting.estimatedBytes;
+    const estimated = workers.estimatedRetainedBytes + parser.bytes + graphs.reduce((n, g) => n + g.metadataBytes * 2 + g.nodes * 512, 0) + files.reduce((n, f) => n + f.memoryBytes, 0) + sharedProjectManifest.status().retainedBytes + sourcePageCacheStatus().estimatedBytes + semanticHotBytes() + recoveryCheckpointPerformance().estimatedMetadataBytes + harnessStateStore.telemetry().accounting.estimatedBytes + semanticCacheStore.telemetry().accounting.estimatedBytes + jobHistoryStore.telemetry().accounting.estimatedBytes;
     const hardware = getResourceProfileStatus();
     return { workerCoordination: workers, estimatedRetainedContextBytes: estimated, retainedContextBudgetBytes: CONTEXT_CACHE_BUDGET,
         diskContextCacheBytes: 0, scratchBudgetBytes: SCRATCH_BUDGET, idleCacheTtlMs: IDLE_RELEASE_MS,
@@ -114,7 +114,7 @@ export async function startResourceMaintenance() {
         if (Date.now() - lastScratch >= 5 * 60000 && !maintenanceInFlight) {
             lastScratch = Date.now();
             // Idle-time cleanup of explicitly owned operational state only.
-            maintenanceInFlight=Promise.allSettled([pruneScratch(),sweepOperationalRetention()]).then(results=>{
+            maintenanceInFlight=Promise.allSettled([pruneScratch(),sweepOperationalRetention(),harnessStateStore.pruneExisting(),semanticCacheStore.pruneExisting()]).then(results=>{
                 cleanupErrors+=results.filter(x=>x.status==='rejected').length;
             }).finally(()=>{maintenanceInFlight=undefined;});
         }

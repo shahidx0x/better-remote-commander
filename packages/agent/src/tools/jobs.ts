@@ -17,7 +17,6 @@
  * Finished jobs are persisted to $BRC_HOME/jobs/<id>.json and reloaded after an agent restart.
  */
 import { randomBytes } from 'node:crypto';
-import fs from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
 import { zodToJsonSchema } from 'zod-to-json-schema';
@@ -28,7 +27,7 @@ import { summarizeCommandActivity } from '../runtime/command-log-summary.js';
 import type { CommandActivityResult } from '../runtime/command-log-summary.js';
 import { getCallContext, withCallContext, type CallContext } from '../context.js';
 import type { CommandProgress } from './brc-tools.js';
-import { homeDir } from '../transport/pairing.js';
+import {jobHistoryStore,processMayBeAlive} from '../runtime/bounded-local-store.js';
 import type { ServerResult } from '../core/types.js';
 import type {ToolResult} from 'brc-shared';
 import type { ToolDefinition } from '../core/tool-definitions.js';
@@ -59,7 +58,6 @@ const MAX_STORED_STEP_OUTPUT = 16_000;
 const KEEP_IN_MEMORY = 32;
 const MAX_MCP_JOB_OUTPUT = 128_000;
 const KEEP_ON_DISK = 100;
-const MAX_JOB_HISTORY_DISK_BYTES = 32 * 1024 * 1024;
 const CANCEL_SETTLE_GRACE_MS = Math.min(10_000,Math.max(100,Number(process.env.BRC_JOB_CANCEL_GRACE_MS)||10_000));
 
 export const JOB_TOOL_NAMES = new Set(['spawn_job', 'wait_jobs', 'get_job', 'list_jobs', 'cancel_job', 'run_parallel']);
@@ -171,7 +169,7 @@ export function isDisjointFileIoBatch(calls: readonly Step[]): boolean {
 }
 
 export const SpawnJobArgsSchema = z.object({
-  command: z.string().optional().describe('Shortcut for a one-command job. Use either command or steps.'),
+  command: z.string().optional().describe('One command; otherwise use steps.'),
   cwd: z.string().optional().describe('Working directory for the command shortcut.'),
   steps: z.array(StepSchema).min(1).max(50).optional().describe('Sequence run in order: each item is {command, cwd?, timeout_ms?} or {tool, args}.'),
   label: z.string().max(120).optional().describe('Short job label.'),
@@ -188,7 +186,7 @@ export const WaitJobsArgsSchema = z.object({
   group: z.string().optional().describe('Wait for every job in this group.'),
   mode: z.enum(['all', 'any']).optional().default('all').describe('all: return when every selected job is done. any: return as soon as one more finishes.'),
   timeout_ms: z.number().int().min(0).max(MAX_WAIT_MS).optional().default(DEFAULT_WAIT_MS),
-  output_chars: z.number().int().min(200).max(50_000).optional().default(3_000).describe('Max output characters shown per step.'),
+  output_chars: z.number().int().min(200).max(50_000).optional().default(3_000).describe('Output characters per step.'),
 });
 
 export const GetJobArgsSchema = z.object({
@@ -196,8 +194,9 @@ export const GetJobArgsSchema = z.object({
   output_chars: z.number().int().min(200).max(32_000).optional().default(8_000),
   step_offset: z.number().int().min(0).max(50).optional().default(0),
   step_limit: z.number().int().min(1).max(20).optional().default(10),
-  output_step: z.number().int().min(0).max(49).optional().describe('Read a retained output page for this zero-based job step, without rerunning the job.'),
-  output_byte_offset: z.number().int().min(0).optional().default(0).describe('Byte offset for output_step; use nextByteOffset from the previous page.'),
+  output_step: z.number().int().min(0).max(49).optional().describe('Page retained output by step.'),
+  output_cursor: z.string().max(100).optional().describe('start or nextCursor for new settled step output.'),
+  output_byte_offset: z.number().int().min(0).optional().default(0).describe('Use nextByteOffset.'),
 });
 
 export const ListJobsArgsSchema = z.object({
@@ -273,6 +272,7 @@ interface Job {
   abort?: AbortController;
   ownerClient?: CallContext['client'];
   ownerRemote?: boolean;
+  ownerPid?:number;
   cancelRequested?: boolean;
   timedOut?: boolean;
   done?: Promise<void>;
@@ -292,15 +292,17 @@ let runningHeavy = 0;
 const runningByGroup = new Map<string, number>();
 const runningFileIo: Array<{ jobId: string; access: { paths: string[]; mutating: boolean } }> = [];
 let historyLoaded = false;
+let historyLoading:Promise<void>|undefined;
+let historyFailures=0,cursorPolls=0,emptyCursorPolls=0,avoidedResultSteps=0;
+export function jobHistoryPerformance(){return {...jobHistoryStore.telemetry(),historyFailures,cursorPolls,emptyCursorPolls,avoidedResultSteps};}
 
 const isFinished = (j: Job) => j.status !== 'queued' && j.status !== 'running';
 function notifyParallelProgress(job:Job):void {
   try{job.parallelProgress?.();}catch{/* Console diagnostics never change job execution. */}
 }
-const jobsDir = () => path.join(homeDir(), 'jobs');
 
 function newId(): string {
-  return `j${Date.now().toString(36)}${randomBytes(2).toString('hex')}`;
+  let id:string;do{id=`j${Date.now().toString(36)}${randomBytes(5).toString('hex')}`;}while(jobs.has(id));return id;
 }
 
 function stepName(s: Step): string {
@@ -327,6 +329,7 @@ function createJob(steps: Step[], opts: { label?: string; group?: string; groupC
     abort: new AbortController(),
     ownerClient:getCallContext()?.client??null,
     ownerRemote:getCallContext()?.remote??false,
+    ownerPid:process.pid,
   };
   job.done = new Promise<void>((r) => { job.resolveDone = r; });
   jobs.set(job.id, job);
@@ -440,7 +443,9 @@ async function runJob(job: Job): Promise<void> {
       const spill=await saveJobOutput(job.id,i,full,job.retainOutput);
       job.results.push({ index: i, name: stepName(step), ok, ms: Date.now() - t0,
         output: resultText(res),...(spill?{spill}:{}) });
-      void persist(job); // durable progress after each settled step
+      // The terminal snapshot includes this last result. Intermediate steps
+      // retain their own checkpoints; do not publish the same last result twice.
+      if(i<job.steps.length-1&&!( !ok&&(uncertain||!job.continueOnError)))void persist(job);
       if (!ok) {
         anyFailed = true;
         // A previous mutation may have committed despite its failed reply.
@@ -623,68 +628,54 @@ function serialisable(job: Job) {
       output:redactJobOutput(r.output)}))};
 }
 
-const diskWrites=new Map<string,Promise<void>>();
 async function persist(job:Job):Promise<void>{
-  // Freeze the snapshot before scheduling I/O: writes for one job may be
-  // triggered from the running step and completion at nearly the same time.
-  let body:string;
-  try{body=JSON.stringify(serialisable(job));}catch{return;}
-  if(Buffer.byteLength(body)>1024*1024)return;
-  const prior=diskWrites.get(job.id)??Promise.resolve();
-  const id=job.id;
-  const current=prior.catch(()=>{}).then(async()=>{
-    const dir=jobsDir();
-    const dest=path.join(dir,id+'.json');
-    const tmp=path.join(dir,id+'.'+process.pid+'.'+Math.random().toString(16).slice(2)+'.tmp');
-    try{
-      await fs.mkdir(dir,{recursive:true,mode:0o700});
-      await fs.writeFile(tmp,body,{mode:0o600,flag:'wx'});
-      await fs.rename(tmp,dest);
-      if(!isFinished(job))return;
-      const names=(await fs.readdir(dir)).filter(n=>n.endsWith('.json'));
-      const entries=(await Promise.all(names.map(async name=>{
-        try{const st=await fs.stat(path.join(dir,name));return{name,time:st.mtimeMs,bytes:st.size};}
-        catch{return null;}
-      }))).filter((e):e is {name:string;time:number;bytes:number}=>!!e).sort((a,b)=>b.time-a.time);
-      let total=0;
-      for(let i=0;i<entries.length;i++){
-        const e=entries[i];total+=e.bytes;
-        if(i>=KEEP_ON_DISK || (total>MAX_JOB_HISTORY_DISK_BYTES && i>=1))
-          await fs.unlink(path.join(dir,e.name)).catch(()=>{});
-      }
-    }finally{await fs.unlink(tmp).catch(()=>{});}
-  });
-  diskWrites.set(id,current);
-  try{await current;}catch{/* persistence is best effort */}
-  finally{if(diskWrites.get(id)===current)diskWrites.delete(id);}
+  // BoundedLocalStore snapshots synchronously and serializes publication
+  // across all jobs. Keep the legacy filename and redacted record format.
+  try{await jobHistoryStore.put('job',job.id,serialisable(job),{keep:KEEP_ON_DISK});}
+  catch{historyFailures++;/* Later progress is best effort; no work is replayed. */}
 }
-
-async function loadHistory(): Promise<void> {
-  if (historyLoaded) return;
-  historyLoaded = true;
-  try {
-    const dir=jobsDir();
-    const names=(await fs.readdir(dir)).filter(f=>f.endsWith('.json'));
-    const ordered=(await Promise.all(names.map(async name=>{
-      try{return{name,mtime:(await fs.stat(path.join(dir,name))).mtimeMs};}
-      catch{return null;}
-    }))).filter((v):v is {name:string;mtime:number}=>!!v).sort((a,b)=>b.mtime-a.mtime).slice(0,KEEP_ON_DISK);
-    for (const {name:f} of ordered) {
-      try {
-        const j = JSON.parse(await fs.readFile(path.join(jobsDir(), f), 'utf8')) as Job;
-        if (!j?.id || jobs.has(j.id)) continue;
-        if (j.status === 'queued' || j.status === 'running') {
-          j.status = 'interrupted'; // completion/side effects were never confirmed
-          j.endedAt = j.endedAt ?? Date.now();
-          j.results.push({index:j.currentStep,name:'Interrupted by agent restart',ok:false,ms:0,
-            output:'Previous agent stopped before this job settled. Inspect files/external effects before retrying any work.'});
-        }
-        j.reported = true;
-        j.done = Promise.resolve();
-        jobs.set(j.id, j);
-      } catch { /* skip bad file */ }
-    }
-  } catch { /* no dir yet */ }
+async function persistInitialJobs(batch:Job[]):Promise<void>{
+  try{
+    const items=batch.map(j=>({category:'job',id:j.id,value:serialisable(j),options:{keep:KEEP_ON_DISK,expectedRevision:null}}));
+    if(items.length===1){const w=items[0];await jobHistoryStore.put(w.category,w.id,w.value,w.options);}
+    else await jobHistoryStore.putBatch(items);
+  }catch{
+    historyFailures++;
+    // No job in this submission has started. Partial disk records, if any,
+    // are recovery evidence, never a reason to replay the submission.
+    for(const j of batch){j.status='interrupted';j.endedAt=Date.now();j.resolveDone?.();jobs.delete(j.id);}
+    throw new AgentError('JOB_HISTORY_UNAVAILABLE','Could not persist job identities before execution; no job in this submission was started. Inspect storage before retrying.');
+  }
+}
+function restoreJob(j:Job,id:string){
+  if(!j||j.id!==id||jobs.has(id)||!Array.isArray(j.steps)||!Array.isArray(j.results)||
+      !['queued','running','succeeded','failed','cancelled','timed_out','interrupted'].includes(j.status))return;
+  if(!isFinished(j)){
+    // Never mistake a different live agent's job for an interrupted one.
+    if(Number.isSafeInteger(j.ownerPid)&&processMayBeAlive(j.ownerPid))return;
+    j.status='interrupted';j.endedAt=j.endedAt??Date.now();
+    j.results.push({index:j.currentStep,name:'Interrupted by agent restart',ok:false,ms:0,
+      output:'Previous agent stopped before this job settled. Inspect files/external effects before retrying any work.'});
+  }
+  j.reported=true;j.done=Promise.resolve();jobs.set(id,j);
+}
+async function loadJob(id:string){
+  if(jobs.has(id)||!/^j[a-z0-9]{7,64}$/.test(id))return;
+  try{const snap=await jobHistoryStore.getSnapshot<Job>('job',id);if(snap)restoreJob(snap.value,id);}
+  catch{historyFailures++;}
+}
+async function loadHistory():Promise<void>{
+  if(historyLoaded)return;
+  if(historyLoading)return historyLoading;
+  historyLoading=(async()=>{
+    try{for(const row of await jobHistoryStore.list<Job>('job',KEEP_ON_DISK))restoreJob(row.value,row.id);historyLoaded=true;}
+    catch{historyFailures++;}
+  })().finally(()=>{historyLoading=undefined;});
+  return historyLoading;
+}
+async function loadSelectedHistory(a:{ids?:string[]}){
+  if(a.ids?.length){for(const id of new Set(a.ids.slice(0,500)))if(!jobs.has(id))await loadJob(id);}
+  else await loadHistory();
 }
 
 function prune(): void {
@@ -720,7 +711,7 @@ function headline(j: Job): string {
   return `[${j.id}${name}${grp}] ${j.status.toUpperCase()} · ${timing}${counts}`;
 }
 
-function detail(j: Job, outputChars: number, stepOffset=0, stepLimit=10): string {
+function renderDetail(j: Job, outputChars: number, stepOffset=0, stepLimit=10): {text:string;nextOffset:number} {
   let s = headline(j);
   if (j.status === 'running' && j.progress) {
     const p = j.progress;
@@ -735,8 +726,11 @@ function detail(j: Job, outputChars: number, stepOffset=0, stepLimit=10): string
   let rendered=0;
   for (const r of selected) {
     const head=`\n  ${r.index + 1}. ${r.ok ? 'OK ' : 'ERR'} ${r.name} (${secs(r.ms)})`;
-    const body=r.output ? '\n'+clip(r.output,Math.min(outputChars,32_000)).split('\n').map(l=>'     '+l).join('\n') : '';
-    if(s.length+head.length+body.length>MAX_MCP_JOB_OUTPUT-600)break;
+    let body=r.output ? '\n'+clip(r.output,Math.min(outputChars,32_000)).split('\n').map(l=>'     '+l).join('\n') : '';
+    const room=MAX_MCP_JOB_OUTPUT-1000-s.length-head.length;
+    if(room<400)break;
+    // An unusually line-heavy first result must not stall the cursor forever.
+    if(body.length>room){if(rendered)break;body=clip(body,room-120);}
     s+=head+body;
     if(r.spill)s+=`\n     [Retained output: ${r.spill.bytes} bytes${r.spill.partial?', partial':''}. Read with get_job({id:"${j.id}",output_step:${r.index},output_byte_offset:0,output_chars:${Math.min(outputChars,8000)}}).]`;
     rendered++;
@@ -745,8 +739,10 @@ function detail(j: Job, outputChars: number, stepOffset=0, stepLimit=10): string
   if(next<j.results.length)s+=`\n[MORE JOB STEPS: ${j.results.length-next} results remain. Call get_job({id:"${j.id}",step_offset:${next},step_limit:${stepLimit},output_chars:${Math.min(outputChars,8000)}}).]`;
   const skipped = j.steps.length - j.results.length;
   if (isFinished(j) && skipped > 0) s += `\n  (${skipped} step(s) not run)`;
-  return s;
+  return {text:s,nextOffset:next};
 }
+function detail(j:Job,outputChars:number,stepOffset=0,stepLimit=10){return renderDetail(j,outputChars,stepOffset,stepLimit).text;}
+const outputCursor=(id:string,offset:number)=>'v1:'+id+':'+offset;
 
 function select(a: { ids?: string[]; group?: string }): { picked: Job[]; missing: string[] } {
   if (a.ids?.length) {
@@ -817,7 +813,7 @@ export async function handleManagedRunCommand(args: unknown): Promise<ServerResu
         maxOutputChars:a.maxOutputChars,timeout_ms:runtimeMs};
   const job = createJob([directStep],{timeoutMs:runtimeMs,label:'run_command'});
   job.quickReturnPending=true;
-  await persist(job);
+  await persistInitialJobs([job]);
   const origin=getCallContext();
   if(origin?.remote)await linkCallJobs(origin.id,[job.id]);
   enqueue(job);
@@ -883,7 +879,6 @@ export async function handleSpawnJob(args: unknown): Promise<ServerResult> {
   if (bad) return jobToolError('NESTED_JOB_TOOL',
     `Tool "${(bad as { tool: string }).tool}" cannot run inside a background job.`,
     'Use job-control tools separately. No job was started.');
-  await loadHistory();
   const origin=getCallContext();
   let reuseId:string|null=null,fingerprint:string|null=null;
   if(a.reuse_key){
@@ -919,7 +914,7 @@ export async function handleSpawnJob(args: unknown): Promise<ServerResult> {
     reuseJobs.set(reuseId,{fingerprint,jobId:job.id,at:Date.now(),ready});
   }
   try{
-    await persist(job);
+    await persistInitialJobs([job]);
     if(origin?.remote)await linkCallJobs(origin.id,[job.id]);
     enqueue(job);settleReuse?.(true);
   }catch(error){settleReuse?.(false);throw error;}
@@ -934,7 +929,7 @@ export async function handleWaitJobs(args: unknown): Promise<ServerResult> {
     'Invalid wait_jobs arguments: '+parsed.error.message.slice(0,700),
     'Pass known ids or a group, and a timeout_ms within the allowed range.');
   const a = parsed.data;
-  await loadHistory();
+  await loadSelectedHistory(a);
   const { picked, missing } = select(a);
   if (!picked.length && missing.length) return jobToolError('JOB_NOT_FOUND',
     `Unknown or expired job IDs: ${missing.slice(0,15).join(', ')}`,
@@ -954,12 +949,13 @@ export async function handleGetJob(args: unknown): Promise<ServerResult> {
     'Invalid get_job arguments: '+parsed.error.message.slice(0,700),
     'Supply a known job id from list_jobs and valid output_chars/step_offset/step_limit.',
     {tool:'list_jobs',args:{limit:50}});
-  await loadHistory();
+  if(!jobs.has(parsed.data.id))await loadJob(parsed.data.id);
   const j = jobs.get(parsed.data.id);
   if (!j) return jobToolError('JOB_NOT_FOUND',
     `Unknown or expired job id: ${parsed.data.id}`,
     'Call list_jobs to find retained job IDs. A job may have been pruned; do not replay a previous command or mutation without checking its effects.',
     {tool:'list_jobs',args:{limit:50}});
+  if(parsed.data.output_cursor!==undefined&&(parsed.data.output_step!==undefined||parsed.data.step_offset!==0))return jobToolError('INVALID_ARGUMENT','output_cursor cannot be combined with output_step or nonzero step_offset.','Use one output paging method at a time.');
   if(parsed.data.output_step!==undefined){
     const step=parsed.data.output_step;
     const result=j.results.find(r=>r.index===step);
@@ -984,8 +980,18 @@ export async function handleGetJob(args: unknown): Promise<ServerResult> {
         nextByteOffset:page.nextByteOffset,totalBytes:page.totalBytes,hasMore:page.hasMore,
         retainedOutputPartial:result.spill.partial, ...(next?{next}:{})}};
   }
-  const out = detail(j, parsed.data.output_chars,parsed.data.step_offset,parsed.data.step_limit);
-  if (isFinished(j) && !out.includes('[MORE JOB STEPS:')) j.reported = true;
+  let offset=parsed.data.step_offset;
+  const cursor=parsed.data.output_cursor;
+  if(cursor!==undefined){
+    const match=/^v1:(j[a-z0-9]{7,64}):(\d{1,3})$/.exec(cursor);
+    if(cursor!=='start'&&(!match||match[1]!==j.id||Number(match[2])>j.results.length))
+      return jobToolError('JOB_OUTPUT_CURSOR_INVALID','Output cursor is not valid for this retained job.','Use output_cursor:start or request the full preview; no job was rerun.');
+    offset=cursor==='start'?0:Number(match![2]);cursorPolls++;avoidedResultSteps+=offset;
+  }
+  const rendered=renderDetail(j,parsed.data.output_chars,offset,parsed.data.step_limit);
+  const out=rendered.text,nextOffset=rendered.nextOffset;
+  if(cursor!==undefined&&nextOffset===offset)emptyCursorPolls++;
+  if (isFinished(j) && nextOffset>=j.results.length) j.reported = true;
   const answer=text(out);
   const retention={enabled:spillEnabled(j.retainOutput),optInRequiredByDefault:true,
     storedStepCount:j.results.filter(x=>!!x.spill).length,
@@ -994,8 +1000,9 @@ export async function handleGetJob(args: unknown): Promise<ServerResult> {
     storeCommandArguments:false,automaticJobReplay:false,
     note:'Large output retention is disabled by default unless explicitly requested or enabled in the local environment. Redaction is best effort; retained output can still contain sensitive data.'};
   return {...answer,structuredContent:{jobId:j.id,status:j.status,pending:!isFinished(j),steps:j.steps.length,
-    results:j.results.length,stepOffset:parsed.data.step_offset,
-    hasMoreSteps:parsed.data.step_offset+parsed.data.step_limit<j.results.length,
+    results:j.results.length,stepOffset:offset,
+    hasMoreSteps:nextOffset<j.results.length,nextCursor:outputCursor(j.id,Math.min(nextOffset,j.results.length)),
+    ...(cursor!==undefined?{delta:true,newResults:nextOffset-offset,unchanged:nextOffset===offset}:{}),
     outputRetention:retention}};
 }
 
@@ -1065,8 +1072,6 @@ export async function handleRunParallel(args: unknown): Promise<ServerResult> {
         'Call #'+(i+1)+' has a duplicate, self, or future dependency.',
         'Use zero-based depends_on indices strictly smaller than the current call index. No tasks were started.');
   }
-  await loadHistory();
-
   if (queue.length + a.calls.length > MAX_QUEUED_JOBS)
     return jobToolError('JOB_QUEUE_FULL',
       `The batch would exceed the ${MAX_QUEUED_JOBS}-job queue; no calls were started.`,
@@ -1087,7 +1092,7 @@ export async function handleRunParallel(args: unknown): Promise<ServerResult> {
     batch[i].dependsOn=a.calls[i].depends_on.map(index=>batch[index].id);
   // Save all job identities and associate the originating remote call before
   // dispatch. A lost result can be recovered by lookupCallId, with no replay.
-  await Promise.all(batch.map(job=>persist(job)));
+  await persistInitialJobs(batch);
   const origin=getCallContext();
   if(origin?.remote)await linkCallJobs(origin.id,batch.map(job=>job.id));
   let observedPeakConcurrency=0,lastProgress='';

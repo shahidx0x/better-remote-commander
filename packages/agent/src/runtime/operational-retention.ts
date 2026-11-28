@@ -13,6 +13,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import {homeDir} from '../transport/pairing.js';
 import {enabledByDefault} from './feature-defaults.js';
+import {jobHistoryStore,processMayBeAlive} from './bounded-local-store.js';
 
 const DAY=24*60*60_000;
 const MAX_SCAN=4096;
@@ -108,6 +109,9 @@ async function cleanFamily(root:string,policy:Policy,now:number):Promise<Retenti
  if(!st.isDirectory()||st.isSymbolicLink()){
   result.directorySkipped=true;return result;
  }
+ // Adopted job history now enforces its own quota with a cooperative
+ // lease and live-owner protection. The legacy sweeper must not race it.
+ const adoptedJobs=policy.name==='jobs'&&await fs.lstat(path.join(folder,'.brc-owned')).then(s=>s.isFile()&&!s.isSymbolicLink()).catch(()=>false);
  const records:FileInfo[]=[],temps:FileInfo[]=[];
  let handle:Awaited<ReturnType<typeof fs.opendir>>|undefined;
  try{
@@ -148,7 +152,21 @@ async function cleanFamily(root:string,policy:Policy,now:number):Promise<Retenti
    return false;
   }
  }
- for(const item of temps)if(now-item.mtime>TMP_AGE_MS)await remove(item,true);
+ for(const item of temps)if(now-item.mtime>TMP_AGE_MS){
+  const pid=/\.(\d+)\.[a-f0-9]+\.tmp$/.exec(item.name);
+  if(pid&&processMayBeAlive(Number(pid[1])))continue;
+  await remove(item,true);
+ }
+ if(adoptedJobs){
+  // Only the owning store may evict job records. Skip routine scans when
+  // under quota; pressure-triggered maintenance remains lease-protected.
+  const bytes=records.reduce((n,e)=>n+e.bytes,0);
+  if(records.length>policy.maxFiles||bytes>policy.maxBytes){
+   try{await jobHistoryStore.trimCategory('job',policy.maxFiles);await jobHistoryStore.prune();const after=await jobHistoryStore.status();result.kept=after.records;result.keptBytes=after.bytes;result.removed+=Math.max(0,records.length-after.records);result.removedBytes+=Math.max(0,bytes-after.bytes);return result;}
+   catch{result.failures++;}
+  }
+  result.kept=records.length;result.keptBytes=bytes;return result;
+ }
  records.sort((a,b)=>b.mtime-a.mtime);
  let keptCount=0,keptBytes=0;
  for(const item of records){

@@ -68,6 +68,9 @@ interface Graph {
     durationMs: number;
     metadataBytes: number;
     goModule?: string;
+    graphRevision:number;
+    connectionMode:'full'|'incremental'|'unchanged';
+    connectionSources:number;
 }
 const stamp = (s: import('node:fs').Stats) => `${s.size}:${s.mtimeMs}:${s.ctimeMs}:${s.ino}`;
 const graphKey = (root: string) => process.platform === 'win32' ? root.toLowerCase() : root;
@@ -78,7 +81,7 @@ export class CodeGraph {
             g.dirty = true;
             g.version++;
         } }
-    status() { return [...this.projects.values()].map(g => ({ root: g.root, nodes: g.nodes.size, edges: g.edges.length, metadataBytes: g.metadataBytes, watching: !!g.watcher, partial: g.partial, lastBuildMs: g.durationMs, reused: g.hits, reparsed: g.misses, persistent: false })); }
+    status() { return [...this.projects.values()].map(g => ({ root: g.root, nodes: g.nodes.size, edges: g.edges.length, metadataBytes: g.metadataBytes, watching: !!g.watcher, partial: g.partial, lastBuildMs: g.durationMs, reused: g.hits, reparsed: g.misses, graphRevision:g.graphRevision,connectionMode:g.connectionMode,connectionSources:g.connectionSources,persistent: false })); }
     clear(root?: string) { for (const [k, g] of this.projects)
         if (!root || graphKey(root) === k) {
             g.watcher?.close();
@@ -92,7 +95,7 @@ export class CodeGraph {
             this.pruneIdle();
             if(this.projects.size >= 4){const oldest=[...this.projects.values()].filter(p=>!p.building).sort((a,b)=>a.accessedAt-b.accessedAt)[0];if(oldest)this.clear(oldest.root);}
             if(this.projects.size >= 4) throw new AgentError('GRAPH_BUSY','All graph slots are active; retry later.');
-            g = { root, accessedAt: Date.now(), nodes: new Map(), edges: [], unresolved: [], files: [], listedAt: 0, dirty: true, version: 0, errors: [], partial: false, enumerationTruncated: false, scanned: 0, hits: 0, misses: 0, durationMs: 0, metadataBytes: 0 };
+            g = { root, accessedAt: Date.now(), nodes: new Map(), edges: [], unresolved: [], files: [], listedAt: 0, dirty: true, version: 0, errors: [], partial: false, enumerationTruncated: false, scanned: 0, hits: 0, misses: 0, durationMs: 0, metadataBytes: 0,graphRevision:0,connectionMode:'full',connectionSources:0 };
             this.projects.set(key, g);
             const target = g;
             try {
@@ -117,7 +120,7 @@ export class CodeGraph {
           && (!focused || entry.nodes.has(focused))){
             entry.hits=entry.nodes.size;
             entry.misses=0;
-            entry.durationMs=0;
+            entry.durationMs=0;entry.connectionMode='unchanged';entry.connectionSources=0;
             return entry;
           }
         entry.building = this.build(entry,requestedLimit,focus,force).finally(() => { entry.building = undefined; });
@@ -125,7 +128,7 @@ export class CodeGraph {
         return entry;
     }
     private async build(g: Graph, maxFiles: number, focus: string | undefined, force: boolean) {
-        const started = Date.now(), version = g.version;
+        const started = Date.now(), version = g.version,previousNodes=g.nodes,previousPartial=g.partial,previousModule=g.goModule;
         if (force || g.dirty || !g.watcher || Date.now() - g.listedAt > 5000) {
             const list = await listProjectFiles(g.root, (process.env.BRC_RESOURCE_PROFILE === 'responsive' || process.env.BRC_LOW_RESOURCE_MODE === '1') ? 8000 : 15000,{fresh:force || g.dirty || g.listedAt===0});
             g.files = list.files.filter(sourceCandidate);
@@ -240,12 +243,30 @@ export class CodeGraph {
                 changed = true;
             g.goModule = undefined;
         }
-        if (changed)
-            this.connect(g);
+        g.connectionMode='unchanged';g.connectionSources=0;
+        if(changed||(previousPartial&&!g.partial)){
+            g.graphRevision++;
+            // Existing target paths and namespace/module providers must be
+            // unchanged before old resolutions can be reused. A bounded or
+            // partial graph, file addition/removal, provider change, or force
+            // refresh always rebuilds relationships conservatively.
+            let full=force||previousPartial||g.partial||g.dirty||previousModule!==g.goModule||previousNodes.size!==nodes.size||g.edges.length>=11000||g.unresolved.length>=3500;
+            const sources=new Set<string>();
+            if(!full)for(const [file,node] of nodes){
+                const old=previousNodes.get(file);
+                if(!old||old.language!==node.language){full=true;break;}
+                if(old===node)continue;
+                if(JSON.stringify(old.provides)!==JSON.stringify(node.provides)||
+                   (node.provides.length>0&&JSON.stringify(old.symbols.map(s=>s.name))!==JSON.stringify(node.symbols.map(s=>s.name)))){full=true;break;}
+                if(JSON.stringify(old.imports)!==JSON.stringify(node.imports))sources.add(file);
+            }
+            if(full||sources.size>Math.max(16,Math.floor(nodes.size/3))){this.connect(g);g.connectionMode='full';g.connectionSources=nodes.size;}
+            else if(sources.size){this.connect(g,sources);g.connectionMode='incremental';g.connectionSources=sources.size;}
+        }
         g.durationMs = Date.now() - started;
     }
-    private connect(g: Graph) {
-        const edges: GraphEdge[] = [], unresolved: Graph['unresolved'] = [], seen = new Set<string>();
+    private connect(g: Graph,sources?:ReadonlySet<string>) {
+        const edges: GraphEdge[] = sources?g.edges.filter(e=>!sources.has(e.from)):[], unresolved: Graph['unresolved'] = sources?g.unresolved.filter(e=>!sources.has(e.from)):[], seen = new Set<string>();
         const namespace = new Map<string, string[]>();
         const addNs = (n: string, f: string) => { const a = namespace.get(n) ?? []; if (a.length < 100 && !a.includes(f))
             a.push(f); namespace.set(n, a); };
@@ -263,7 +284,8 @@ export class CodeGraph {
             const matches = [...new Set(attempts.map(exact).filter((f): f is string => !!f))];
             return matches.slice(0, 40);
         };
-        for (const node of g.nodes.values())
+        for (const node of g.nodes.values()){
+            if(sources&&!sources.has(node.file))continue;
             for (const imp of node.imports) {
                 if (edges.length >= 12000) {
                     g.partial = true;
@@ -348,6 +370,7 @@ export class CodeGraph {
                         g.partial = true;
                 }
                 for (const to of targets) {
+                    if(edges.length>=12000){g.partial=true;break;}
                     const key = node.file + '\0' + to + '\0' + imp.line;
                     if (seen.has(key))
                         continue;
@@ -355,6 +378,7 @@ export class CodeGraph {
                     edges.push({ from: node.file, to, specifier: imp.specifier, line: imp.line, kind: imp.kind ?? 'import', confidence });
                 }
             }
+        }
         g.edges = edges;
         g.unresolved = unresolved;
     }
@@ -403,7 +427,7 @@ export class CodeGraph {
         }
         const selected = nodes.slice(0, limit), selectedPaths = new Set(selected.map(n => n.file));
         edges = edges.filter(e => selectedPaths.has(e.from) && selectedPaths.has(e.to));
-        return { root: g.root, nodes: selected.map(({ file, sha256, language, provider, symbols, truncated }) => ({ file, sha256, language, provider, symbols: (terms.length?symbols.map(s=>({s,score:taskMatch(s.qualifiedName,terms)})).sort((a,b)=>b.score-a.score).map(v=>v.s):symbols).slice(0, 20).map(({ name, qualifiedName, kind, line, endLine }) => ({ name, qualifiedName, kind, line, endLine })), truncated: truncated || symbols.length > 20 })), edges: edges.slice(0, 500), unresolved: g.unresolved.filter(i => selectedPaths.has(i.from)).slice(0, 100), scannedFiles: g.scanned, stale: g.dirty, truncated: g.partial || nodes.length > limit || edges.length > 500, errors: g.errors, cache: { reused: g.hits, reparsed: g.misses, durationMs: g.durationMs, metadataBytes: g.metadataBytes, persistent: false }, semantics: 'A bounded file/import candidate graph, not a runtime call graph, type system or test coverage graph.' };
+        return { root: g.root, nodes: selected.map(({ file, sha256, language, provider, symbols, truncated }) => ({ file, sha256, language, provider, symbols: (terms.length?symbols.map(s=>({s,score:taskMatch(s.qualifiedName,terms)})).sort((a,b)=>b.score-a.score).map(v=>v.s):symbols).slice(0, 20).map(({ name, qualifiedName, kind, line, endLine }) => ({ name, qualifiedName, kind, line, endLine })), truncated: truncated || symbols.length > 20 })), edges: edges.slice(0, 500), unresolved: g.unresolved.filter(i => selectedPaths.has(i.from)).slice(0, 100), scannedFiles: g.scanned, stale: g.dirty, truncated: g.partial || nodes.length > limit || edges.length > 500, errors: g.errors, cache: { reused: g.hits, reparsed: g.misses, durationMs: g.durationMs, metadataBytes: g.metadataBytes, graphRevision:g.graphRevision,connectionMode:g.connectionMode,connectionSources:g.connectionSources,persistent: false }, semantics: 'A bounded file/import candidate graph, not a runtime call graph, type system or test coverage graph.' };
     }
 }
 export const codeGraph = new CodeGraph();

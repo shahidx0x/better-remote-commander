@@ -66,14 +66,14 @@ class ReadOnlyCoalescer {
   }
   async run<T>(
     tool:string,args:Record<string,unknown>,callerSignal:AbortSignal|undefined,
-    invoke:(sharedSignal:AbortSignal)=>Promise<T>,
+    invoke:(sharedSignal:AbortSignal)=>Promise<T>,namespace='workflow',
   ):Promise<{value:T;coalesced:boolean}>{
     callerSignal?.throwIfAborted();
     const independent=async()=>({value:await invoke(callerSignal??new AbortController().signal),coalesced:false});
     if(!this.eligible(tool,true)||args.isUrl===true)return independent();
     if(this.activeMutations){this.bypassedForMutation++;return independent();}
     const ctx=getCallContext();
-    const key=taskFingerprint([this.generation,ctx?.remote??false,ctx?.client??null,tool,args]);
+    const key=taskFingerprint([namespace,this.generation,ctx?.remote??false,ctx?.client??null,tool,args]);
     if(!key)return independent();
     let entry=this.inflight.get(key) as Entry<T>|undefined;
     if(entry?.controller.signal.aborted||entry?.settled){this.inflight.delete(key);entry=undefined;}

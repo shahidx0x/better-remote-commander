@@ -69,9 +69,10 @@ test('source ledger uses original native hash without a second read and rejects 
 });
 
 test('read checkpoints batch 8 at a time while mutation starts and outcomes remain durable',async()=>{
- const original=harnessStateStore.put.bind(harnessStateStore);
+ const original=harnessStateStore.put.bind(harnessStateStore),originalBatch=harnessStateStore.putBatch.bind(harnessStateStore);
  let writes=0;
  harnessStateStore.put=async(category,...args)=>{if(category==='execution')writes++;return original(category,...args);};
+ harnessStateStore.putBatch=async(items)=>{writes+=items.filter(x=>x.category==='execution').length;return originalBatch(items);};
  async function run(batch){
   process.env.BRC_READ_CHECKPOINT_BATCH=batch?'1':'0';
   const {execution,trace}=await beginDurableExecution('return '+(batch?'1':'2')+';');
@@ -94,7 +95,7 @@ test('read checkpoints batch 8 at a time while mutation starts and outcomes rema
   const before=await run(false),after=await run(true);
   assert.equal(before,32);assert.equal(after,2);
   console.log('BENCH 16 reads: '+before+' -> '+after+' durable execution writes (93.75% fewer)');
- }finally{harnessStateStore.put=original;delete process.env.BRC_READ_CHECKPOINT_BATCH;}
+ }finally{harnessStateStore.put=original;harnessStateStore.putBatch=originalBatch;delete process.env.BRC_READ_CHECKPOINT_BATCH;}
 });
 
 test('incremental semantic refresh reindexes changed content and preserves unaffected projects', {timeout:60000},async()=>{

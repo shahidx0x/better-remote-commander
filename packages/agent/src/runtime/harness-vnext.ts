@@ -141,13 +141,13 @@ export class WorkflowTrace {
   readonly record:WorkflowTraceRecord;
   private sincePersist=0;
   private constructor(record:WorkflowTraceRecord){this.record=record;}
-  static async create(executionId:string,sourceHash:string,traceId:string=randomUUID()){
+  static async create(executionId:string,sourceHash:string,traceId:string=randomUUID(),initialExecution?:DurableExecution){
     const record:WorkflowTraceRecord={
       version:VERSION,id:traceId,executionId,sourceHash,startedAt:Date.now(),touchedAt:Date.now(),
       status:'running',retries:0,replayedSteps:0,events:[],
     };
     const trace=new WorkflowTrace(record);
-    await trace.persist();
+    await trace.persist(initialExecution);
     return trace;
   }
   static async resume(executionId:string,sourceHash:string,traceId:string){
@@ -158,15 +158,15 @@ export class WorkflowTrace {
     await trace.event('resume',{detail:{previousEvents:trace.record.events.length}});
     return trace;
   }
-  async event(type:string,data:Omit<WorkflowTraceEvent,'at'|'type'>={}){
+  async event(type:string,data:Omit<WorkflowTraceEvent,'at'|'type'>={},checkpoint?:DurableExecution){
     const event:WorkflowTraceEvent={at:Date.now(),type,...data};
     if(event.detail!==undefined)event.detail=boundedDetail(event.detail);
     this.record.events.push(event);
     if(this.record.events.length>MAX_TRACE_EVENTS)this.record.events.splice(0,this.record.events.length-MAX_TRACE_EVENTS);
     this.record.touchedAt=Date.now();
     if(++this.sincePersist>=16||type==='error'||type==='tool_error'||type==='retry'||type==='checkpoint'){
-      this.sincePersist=0;await this.persist();
-    }
+      this.sincePersist=0;await this.persist(checkpoint);
+    }else if(checkpoint)await harnessStateStore.put('execution',checkpoint.id,checkpoint);
   }
   async retry(tool:string,code:string,attempt:number,delayMs:number){
     this.record.retries++;
@@ -176,12 +176,20 @@ export class WorkflowTrace {
     this.record.replayedSteps++;
     await this.event('durable_replay',{tool,detail:{index}});
   }
-  async finish(status:WorkflowTraceRecord['status'],detail?:unknown){
+  async finish(status:WorkflowTraceRecord['status'],detail?:unknown,checkpoint?:DurableExecution){
     this.record.status=status;this.record.finishedAt=Date.now();this.record.touchedAt=Date.now();
     if(detail!==undefined)this.record.events.push({at:Date.now(),type:'finish',detail:boundedDetail(detail)});
-    await this.persist();
+    await this.persist(checkpoint);
   }
-  private async persist(){await harnessStateStore.put('trace',this.record.id,this.record);}
+  private async persist(checkpoint?:DurableExecution){
+    if(!checkpoint){await harnessStateStore.put('trace',this.record.id,this.record);return;}
+    // Publish the execution ledger FIRST. A crash between records leaves a
+    // conservative ledger, never a trace that authorizes mutation replay.
+    try{await harnessStateStore.putBatch([{category:'execution',id:checkpoint.id,value:checkpoint},{category:'trace',id:this.record.id,value:this.record}]);}
+    catch(error){if(!(error instanceof AgentError)||error.code!=='LOCAL_STORE_BATCH_TOO_LARGE')throw error;
+      await harnessStateStore.put('execution',checkpoint.id,checkpoint);await harnessStateStore.put('trace',this.record.id,this.record);
+    }
+  }
   snapshot(){return {
     traceId:this.record.id,executionId:this.record.executionId,status:this.record.status,
     retries:this.record.retries,replayedSteps:this.record.replayedSteps,
@@ -221,8 +229,7 @@ export async function beginDurableExecution(source:string,invocationKey?:string)
     version:VERSION,id,invocationKey,sourceHash,source,createdAt:now,touchedAt:now,status:'running',
     traceId,cursor:0,steps:[],namedSteps:{},
   };
-  await harnessStateStore.put('execution',id,execution);
-  const trace=await WorkflowTrace.create(id,sourceHash,traceId);
+  const trace=await WorkflowTrace.create(id,sourceHash,traceId,execution);
   await trace.event('start');
   return {execution,trace,resumed:false};
 }
@@ -283,10 +290,9 @@ export async function durablePrepareStep(
   if(!batch){
     // Flush preceding read steps together with the non-read start marker.
     // This remains a durable boundary before any possible side effect.
-    await harnessStateStore.put('execution',execution.id,execution);
     bufferedReads.delete(execution);
   }
-  await trace.event(batch?'read_checkpoint':'checkpoint',{tool,detail:{index,state:'started',readOnly}});
+  await trace.event(batch?'read_checkpoint':'checkpoint',{tool,detail:{index,state:'started',readOnly}},batch?undefined:execution);
   return {index};
 }
 export async function durableSettleStep(
@@ -315,19 +321,17 @@ export async function durableSettleStep(
   }
   execution.touchedAt=Date.now();
   const count=(bufferedReads.get(execution)??0)+1;
-  if(!batch||count>=READ_CHECKPOINT_BATCH){
-    await harnessStateStore.put('execution',execution.id,execution);
-    bufferedReads.delete(execution);
-  }else bufferedReads.set(execution,count);
-  await trace.event(batch?'read_checkpoint':'checkpoint',{tool:step.tool,detail:{index,state:step.state,attempts,replayable:step.replayable}});
+  const flush=!batch||count>=READ_CHECKPOINT_BATCH;
+  if(flush)bufferedReads.delete(execution);
+  else bufferedReads.set(execution,count);
+  await trace.event(batch?'read_checkpoint':'checkpoint',{tool:step.tool,detail:{index,state:step.state,attempts,replayable:step.replayable}},flush?execution:undefined);
 }
 export async function finishDurableExecution(
   execution:DurableExecution,status:DurableExecution['status'],result:unknown,trace:WorkflowTrace,
 ){
   execution.status=status;execution.finishedAt=Date.now();execution.touchedAt=Date.now();
   execution.resultDigest=hash(stable(result).slice(0,100_000));
-  await harnessStateStore.put('execution',execution.id,execution);
-  await trace.finish(status,result);
+  await trace.finish(status,result,execution);
 }
 
 export async function durableNamedStepGet(

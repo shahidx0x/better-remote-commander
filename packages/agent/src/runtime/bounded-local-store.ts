@@ -17,6 +17,14 @@ const NAME=/^[a-z][a-z0-9-]{0,31}$/;
 const ID=/^[a-zA-Z0-9._-]{1,128}$/;
 const OWNED_RECORD=/^[a-z][a-z0-9-]{0,31}--[a-zA-Z0-9._-]{1,128}\.json$/;
 const MAX_SCAN=4096;
+const JOB_RECORD=/^j[a-z0-9]{7,64}\.json$/;
+const JOB_ID=/^j[a-z0-9]{7,64}$/;
+const JOB_GRACE=6*60*60_000;
+const MAX_BATCH_BYTES=8*1024*1024;
+export function processMayBeAlive(pid:unknown){
+  if(typeof pid!=='number'||!Number.isSafeInteger(pid)||pid<=0)return false;
+  try{process.kill(pid,0);return true;}catch(e){return (e as NodeJS.ErrnoException).code!=='ESRCH';}
+}
 const ACCOUNT_ENTRIES=1024,ACCOUNT_BYTES=768*1024,RECONCILE_MS=30_000,MAX_DIRTY=64;
 const GENERATION='.brc-generation';
 const directoryStamp=(st:Stats)=>[st.dev,st.ino,st.birthtimeMs,st.mtimeMs,st.ctimeMs].join(':');
@@ -30,6 +38,10 @@ interface Entry {
 }
 interface Accounting {root:string;generation:string;stamp:string;at:number;rows:Map<string,Entry>;bytes:number;estimatedBytes:number}
 interface WriteLease {guard:()=>Promise<void>;mark:()=>Promise<string>;root:string;}
+export interface LocalWriteOptions{keep?:number;expectedRevision?:string|null;}
+export interface LocalWrite{category:string;id:string;value:unknown;options?:LocalWriteOptions;}
+interface PreparedWrite{category:string;id:string;dest:string;name:string;bytes:Buffer;keep?:number;expectedRevision?:string|null;}
+type Publication={bytes:number;pruned:number;metadata:LocalRecordMetadata};
 export interface LocalRecordMetadata {
   id:string;
   bytes:number;
@@ -85,12 +97,20 @@ export class BoundedLocalStore {
   private leaseConflicts=0;
   private timestampSkips=0;
   private markerWrites=0;
-  telemetry(){return {accounting:{enabled:process.env.BRC_INCREMENTAL_STORAGE!=='0',hits:this.accountingHits,reconciliations:this.reconciliations,dirtyRefreshes:this.dirtyRefreshes,leaseConflicts:this.leaseConflicts,markerWrites:this.markerWrites,timestampSkips:this.timestampSkips,entries:this.accounting?.rows.size??0,estimatedBytes:this.accounting?.estimatedBytes??0,accountedBytes:this.accounting?.bytes??null,maxEstimatedBytes:ACCOUNT_BYTES,maxEntries:ACCOUNT_ENTRIES,reconcileMs:RECONCILE_MS,cooperatingWritersOnly:true}, scans:this.scans,metadataChecks:this.metadataChecks,recordReads:this.recordReads,recordWrites:this.recordWrites,quotaSorts:this.quotaSorts,filteredNames:this.filteredNames,combinedRetentions:this.combinedRetentions,rejectedIncompleteScans:this.rejectedIncompleteScans,metadataLookups:this.metadataLookups};}
+  private transactions=0;
+  private batchTransactions=0;
+  private batchRecords=0;
+  private revisionConflicts=0;
+  private protectedJobRecords=0;
+  private orphanTempsRemoved=0;
+  telemetry(){return {transactions:this.transactions,batchTransactions:this.batchTransactions,batchRecords:this.batchRecords,revisionConflicts:this.revisionConflicts,protectedJobRecords:this.protectedJobRecords,orphanTempsRemoved:this.orphanTempsRemoved,accounting:{enabled:process.env.BRC_INCREMENTAL_STORAGE!=='0',hits:this.accountingHits,reconciliations:this.reconciliations,dirtyRefreshes:this.dirtyRefreshes,leaseConflicts:this.leaseConflicts,markerWrites:this.markerWrites,timestampSkips:this.timestampSkips,entries:this.accounting?.rows.size??0,estimatedBytes:this.accounting?.estimatedBytes??0,accountedBytes:this.accounting?.bytes??null,maxEstimatedBytes:ACCOUNT_BYTES,maxEntries:ACCOUNT_ENTRIES,reconcileMs:RECONCILE_MS,cooperatingWritersOnly:true}, scans:this.scans,metadataChecks:this.metadataChecks,recordReads:this.recordReads,recordWrites:this.recordWrites,quotaSorts:this.quotaSorts,filteredNames:this.filteredNames,combinedRetentions:this.combinedRetentions,rejectedIncompleteScans:this.rejectedIncompleteScans,metadataLookups:this.metadataLookups};}
   constructor(
     readonly name:string,
     readonly maxBytes:number,
     readonly maxRecordBytes:number,
+    private readonly legacyJobs=false,
   ){
+    if(legacyJobs&&name!=='jobs')throw new Error('Job layout is restricted to the existing jobs directory.');
     if(!NAME.test(name))throw new Error('Invalid bounded store name.');
     if(!Number.isFinite(maxBytes)||maxBytes<1024*1024)throw new Error('Invalid bounded store quota.');
     if(!Number.isFinite(maxRecordBytes)||maxRecordBytes<1024||maxRecordBytes>maxBytes)
@@ -98,9 +118,16 @@ export class BoundedLocalStore {
   }
   root(){return path.join(homeDir(),this.name);}
   private marker(){return path.join(this.root(),'.brc-owned');}
+  private prefix(category:string){
+    if(!NAME.test(category)||(this.legacyJobs&&category!=='job'))throw new AgentError('INVALID_ARGUMENT','Invalid local store category.');
+    return this.legacyJobs?'':category+'--';
+  }
+  private validId(id:string){return (this.legacyJobs?JOB_ID:ID).test(id);}
+  private ownedName(name:string){return (this.legacyJobs?JOB_RECORD:OWNED_RECORD).test(name);}
   private file(category:string,id:string){
-    if(!NAME.test(category)||!ID.test(id))throw new AgentError('INVALID_ARGUMENT','Invalid local store record identifier.');
-    return path.join(this.root(),category+'--'+id+'.json');
+    const prefix=this.prefix(category);
+    if(!this.validId(id))throw new AgentError('INVALID_ARGUMENT','Invalid local store record identifier.');
+    return path.join(this.root(),prefix+id+'.json');
   }
   private async ensure():Promise<string>{
     const root=this.root();
@@ -116,6 +143,14 @@ export class BoundedLocalStore {
     }else if(!st.isDirectory()||st.isSymbolicLink()){
       throw new AgentError('UNSAFE_CACHE_ROOT','Local agent store must be a real directory, not a symlink.');
     }
+    // The legacy jobs folder has always been agent-owned, with strict job
+    // filenames. Adopt its existing layout without moving or deleting files.
+    if(this.legacyJobs){
+      const markerStat=await fs.lstat(this.marker()).catch(e=>{if((e as NodeJS.ErrnoException).code==='ENOENT')return null;throw e;});
+      if(!markerStat)await fs.writeFile(this.marker(),OWNER,{flag:'wx',mode:0o600}).catch(e=>{if((e as NodeJS.ErrnoException).code!=='EEXIST')throw e;});
+    }
+    const markerStat=await fs.lstat(this.marker()).catch(()=>null);
+    if(!markerStat?.isFile()||markerStat.isSymbolicLink()||markerStat.size!==Buffer.byteLength(OWNER))throw new AgentError('UNOWNED_CACHE_ROOT','Refusing unsafe local store marker.');
     const marker=await fs.readFile(this.marker(),'utf8').catch(()=>'');
     if(marker!==OWNER)throw new AgentError('UNOWNED_CACHE_ROOT','Refusing to modify an unrecognized local agent store.');
     return root;
@@ -155,7 +190,7 @@ export class BoundedLocalStore {
     };
     try{
       identity=await fs.lstat(lockPath);
-      await guard();
+      await guard();this.transactions++;
       const mark=async()=>{
         if(generation)return generation;
         await guard();
@@ -247,15 +282,27 @@ export class BoundedLocalStore {
       a.generation=generation;a.stamp=directoryStamp(await fs.lstat(root));
     }else this.accounting=undefined;
   }
-  private async scan(root:string,prefix='',filterId?:(id:string)=>boolean){
+  private async scan(root:string,prefix='',filterId?:(id:string)=>boolean,collectTemps=false){
     this.scans++;
-    const entries:Entry[]=[];
+    const entries:Entry[]=[],orphanTemps:Entry[]=[];
     let limitHit=false,incomplete=false,count=0;
     for(const dirent of await fs.readdir(root,{withFileTypes:true})){
       if(dirent.name==='.brc-owned')continue;
       if(++count>MAX_SCAN){limitHit=true;incomplete=true;break;}
-      if(!dirent.isFile()||dirent.isSymbolicLink()||!dirent.name.endsWith('.json'))continue;
-      if(prefix&&(!dirent.name.startsWith(prefix)||(filterId&&!filterId(dirent.name.slice(prefix.length,-5))))){this.filteredNames++;continue;}
+      if(!dirent.isFile()||dirent.isSymbolicLink())continue;
+      if(!dirent.name.endsWith('.json')){
+        if(collectTemps){
+          const match=/^(.*)\.(\d+)\.([a-f0-9]{10}|[a-f0-9]{32})\.tmp$/.exec(dirent.name);
+          if(match&&(this.ownedName(match[1])||(match[1]===GENERATION&&match[3].length===32))&&!processMayBeAlive(Number(match[2]))){
+            const file=path.join(root,dirent.name);
+            try{this.metadataChecks++;const st=await fs.lstat(file);
+              if(st.isFile()&&!st.isSymbolicLink()&&Date.now()-st.mtimeMs>=2*60*60_000)orphanTemps.push(entry(file,dirent.name,st));
+            }catch{incomplete=true;}
+          }
+        }
+        continue;
+      }
+      if((prefix&&!dirent.name.startsWith(prefix))||(filterId&&!filterId(dirent.name.slice(prefix.length,-5)))){this.filteredNames++;continue;}
       const file=path.join(root,dirent.name);
       try{
         this.metadataChecks++;
@@ -268,20 +315,40 @@ export class BoundedLocalStore {
     }
     this.scanLimitHit=limitHit;this.scanIncomplete=incomplete;
     if(this.accounting?.root===root&&(incomplete||entries.some(e=>this.accounting!.rows.get(e.name)?.signature!==e.signature)))this.clearAccounting();
-    return {entries,incomplete};
+    return {entries,incomplete,orphanTemps};
   }
   private requireComplete(incomplete:boolean){
     if(!incomplete)return;
     this.rejectedIncompleteScans++;
     throw new AgentError('LOCAL_STORE_SCAN_INCOMPLETE','Cannot safely account for local storage. Existing records were not replaced; inspect the owned store and retry.');
   }
-  private async removeEntry(row:Entry,guard?:()=>Promise<void>,strict=false){
+  private async mayEvictJob(row:Entry){
+    if(!this.legacyJobs)return true;
+    if(row.bytes>this.maxRecordBytes)return false;
+    try{
+      this.recordReads++;
+      const value=JSON.parse(await fs.readFile(row.file,'utf8'));
+      if(value?.id!==row.name.slice(0,-5)||!Array.isArray(value.steps)||!Array.isArray(value.results))return false;
+      if(['succeeded','failed','cancelled','timed_out','interrupted'].includes(value.status))return true;
+      // Live owner records are pinned. A legacy record without owner identity
+      // receives the same conservative six-hour grace as idle maintenance.
+      if(['queued','running'].includes(value.status)){
+        const protectedRecord=Number.isSafeInteger(value.ownerPid)&&value.ownerPid>0?processMayBeAlive(value.ownerPid):Date.now()-row.mtimeMs<JOB_GRACE;
+        if(protectedRecord)this.protectedJobRecords++;
+        return !protectedRecord;
+      }
+      return false;
+    }catch{return false;}
+  }
+  private async removeEntry(row:Entry,guard?:()=>Promise<void>,strict=false,explicit=false){
     // Only our record names, never arbitrary JSON or symbolic links.
-    if(!OWNED_RECORD.test(row.name))return false;
+    if(!this.ownedName(row.name))return false;
     try{
       this.metadataChecks++;
       const current=await fs.lstat(row.file);
       if(!current.isFile()||current.isSymbolicLink()||signature(current)!==row.signature){this.accounting=undefined;if(strict)throw new AgentError('LOCAL_STORE_CONFLICT','Quota candidate changed. Reconcile before publishing.');return false;}
+      if(!explicit&&!await this.mayEvictJob(row))return false;
+      if(this.legacyJobs&&signature(await fs.lstat(row.file))!==row.signature){this.clearAccounting();if(strict)throw new AgentError('LOCAL_STORE_CONFLICT','Job record changed during retention.');return false;}
       await guard?.();
       await fs.unlink(row.file);
       this.accountDelete(row.name);
@@ -289,27 +356,38 @@ export class BoundedLocalStore {
       return true;
     }catch(error){this.accounting=undefined;if(error instanceof AgentError)throw error;if(strict)throw new AgentError('LOCAL_STORE_CONFLICT','Quota candidate could not be verified. Reconcile before publishing.');return false;}
   }
-  private async trimRows(rows:Entry[],category:string,keep:number,protect?:string,guard?:()=>Promise<void>){
-    const prefix=category+'--';
-    const selected=rows.filter(e=>e.name.startsWith(prefix)&&ID.test(e.name.slice(prefix.length,-5)));
-    if(selected.length<=keep)return {removed:0,removedBytes:0};
-    selected.sort(newest);
-    // The just-published record is always retained, even on equal timestamps.
-    const keepNames=new Set<string>();
-    if(protect)keepNames.add(protect);
-    for(const row of selected)if(keepNames.size<keep)keepNames.add(row.name);
+  private async trimRows(rows:Entry[],category:string,keep:number,protect?:string|ReadonlySet<string>,guard?:()=>Promise<void>){
+    const prefix=this.prefix(category);
+    const selected=rows.filter(e=>e.name.startsWith(prefix)&&this.validId(e.name.slice(prefix.length,-5)));
+    const removedNames=new Set<string>();
+    if(selected.length<=keep)return {removed:0,removedBytes:0,removedNames};
+    selected.sort(oldest);
+    const protectedNames=typeof protect==='string'?new Set([protect]):protect;
     let removed=0,removedBytes=0;
-    for(const row of selected)if(!keepNames.has(row.name)&&await this.removeEntry(row,guard)){
-      removed++;removedBytes+=row.bytes;
+    // Retain newest evictable records, skipping pinned active jobs. Batch
+    // targets are protected together, including older target replacements.
+    for(const row of selected){
+      if(selected.length-removed<=keep)break;
+      if(!protectedNames?.has(row.name)&&await this.removeEntry(row,guard)){
+        removed++;removedBytes+=row.bytes;removedNames.add(row.name);
+      }
     }
-    return {removed,removedBytes};
+    return {removed,removedBytes,removedNames};
   }
   private async pruneLocked(lease:WriteLease):Promise<{bytes:number;records:number;removed:number;removedBytes:number}>{
     const {root}=lease;
     this.clearAccounting();
-    const {entries,incomplete}=await this.scan(root);
+    const {entries,incomplete,orphanTemps}=await this.scan(root,'',undefined,true);
     let bytes=entries.reduce((n,e)=>n+e.bytes,0),removed=0,removedBytes=0;
     if(incomplete)return {bytes,records:entries.length,removed,removedBytes};
+    for(const row of orphanTemps){
+      const pid=/\.(\d+)\.[a-f0-9]+\.tmp$/.exec(row.name);
+      if(!pid||processMayBeAlive(Number(pid[1])))continue;
+      try{const current=await fs.lstat(row.file);
+        if(signature(current)!==row.signature||!current.isFile()||current.isSymbolicLink())continue;
+        await lease.guard();await fs.unlink(row.file);this.orphanTempsRemoved++;
+      }catch(error){if(error instanceof AgentError)throw error;}
+    }
     if(bytes>this.maxBytes){await lease.mark();this.quotaSorts++;entries.sort(oldest);}
     for(const row of entries){
       if(bytes<=this.maxBytes)break;
@@ -323,7 +401,7 @@ export class BoundedLocalStore {
     this.lane=run.then(()=>{},()=>{});
     return run;
   }
-  async put(category:string,id:string,value:unknown,options?:{keep?:number}):Promise<{bytes:number;pruned:number;metadata:LocalRecordMetadata}>{
+  private prepare(category:string,id:string,value:unknown,options?:LocalWriteOptions):PreparedWrite{
     const json=JSON.stringify(value);
     const bytes=Buffer.from(json,'utf8');
     if(bytes.length>this.maxRecordBytes)
@@ -331,28 +409,55 @@ export class BoundedLocalStore {
         'Local agent record exceeds '+this.maxRecordBytes+' bytes; reduce the workflow/index payload.');
     const keep=options?.keep;
     if(keep!==undefined)retentionLimit(keep);
-    // Validate identifiers before any maintenance.
     const dest=this.file(category,id),name=path.basename(dest);
+    if(options?.expectedRevision!==undefined&&options.expectedRevision!==null&&typeof options.expectedRevision!=='string')
+      throw new AgentError('INVALID_ARGUMENT','Invalid expected local record revision.');
+    return {category,id,dest,name,bytes,keep,expectedRevision:options?.expectedRevision};
+  }
+  async put(category:string,id:string,value:unknown,options?:LocalWriteOptions):Promise<Publication>{
+    return (await this.publish([this.prepare(category,id,value,options)]))[0];
+  }
+  /** One cooperative lease and generation for several independent atomic
+   * publications. Not an all-or-nothing multi-file transaction. All targets
+   * and CAS preconditions are checked before the first publication.
+   */
+  async putBatch(writes:readonly LocalWrite[]):Promise<Publication[]>{
+    if(!writes.length||writes.length>50)throw new AgentError('INVALID_ARGUMENT','Local store batch must contain 1-50 records.');
+    const prepared=writes.map(w=>this.prepare(w.category,w.id,w.value,w.options));
+    if(new Set(prepared.map(w=>w.name)).size!==prepared.length)throw new AgentError('INVALID_ARGUMENT','Duplicate local store batch target.');
+    if(prepared.reduce((n,w)=>n+w.bytes.length,0)>MAX_BATCH_BYTES)throw new AgentError('LOCAL_STORE_BATCH_TOO_LARGE','Local storage batch exceeds 8 MiB.');
+    return this.publish(prepared);
+  }
+  private async publish(items:PreparedWrite[]):Promise<Publication[]>{
     return this.serial(()=>this.lease(async lease=>{
-      const {root}=lease;
+      const {root}=lease,protectedNames=new Set(items.map(w=>w.name));
       let {entries,bytes:accountedBytes}=await this.accountingSnapshot(root);
-      let previous=entries.find(e=>e.name===name);
-      const statTarget=()=>fs.lstat(dest).catch((e:NodeJS.ErrnoException)=>{if(e.code==='ENOENT')return null;throw e;});
-      let old=await statTarget();
-      const conflict=()=>old?(!old.isFile()||old.isSymbolicLink()||!previous||signature(old)!==previous.signature):!!previous;
-      if(conflict()){
-        // No change has been made. Reconcile once if a reader or external
-        // metadata observation invalidated the cached target identity.
-        this.clearAccounting();
-        ({entries,bytes:accountedBytes}=await this.accountingSnapshot(root));
-        previous=entries.find(e=>e.name===name);old=await statTarget();
-        if(conflict())throw new AgentError('LOCAL_STORE_CONFLICT','Local store record changed during accounting; retry publication.');
+      const statTarget=(dest:string)=>fs.lstat(dest).catch((e:NodeJS.ErrnoException)=>{if(e.code==='ENOENT')return null;throw e;});
+      const conflicts=async()=>{
+        for(const w of items){
+          const previous=entries.find(e=>e.name===w.name),old=await statTarget(w.dest);
+          if(old?(!old.isFile()||old.isSymbolicLink()||!previous||signature(old)!==previous.signature):!!previous)return true;
+        }
+        return false;
+      };
+      if(await conflicts()){
+        this.clearAccounting();({entries,bytes:accountedBytes}=await this.accountingSnapshot(root));
+        if(await conflicts())throw new AgentError('LOCAL_STORE_CONFLICT','Local store record changed during accounting; retry publication.');
       }
+      for(const w of items)if(w.expectedRevision!==undefined&&w.expectedRevision!==(entries.find(e=>e.name===w.name)?.signature??null)){
+        this.revisionConflicts++;throw new AgentError('LOCAL_STORE_REVISION_CONFLICT','Local record revision changed. Read the current record before retrying.');
+      }
+      // No batch member may be quota-evicted by a later member.
+      if(items.reduce((n,w)=>n+w.bytes.length,0)>this.maxBytes)throw new AgentError('LOCAL_STORE_QUOTA','Batch targets cannot fit in the local store quota.');
+      const generation=await lease.mark(),publishedRows:Publication[]=[];
+      if(items.length>1){this.batchTransactions++;this.batchRecords+=items.length;}
+      for(const w of items){
+      const {category,id,dest,name,bytes,keep}=w;
+      const previous=entries.find(e=>e.name===name);
       let projected=accountedBytes-(previous?.bytes??0)+bytes.length;
       const retained=entries.filter(e=>e.name!==name);
       const temp=dest+'.'+process.pid+'.'+randomBytes(5).toString('hex')+'.tmp';
       let pruned=0,staged:Stats|undefined;
-      const generation=await lease.mark();
       try{
         await fs.writeFile(temp,bytes,{flag:'wx',mode:0o600});
         staged=await fs.lstat(temp);
@@ -363,7 +468,7 @@ export class BoundedLocalStore {
           retained.sort(oldest);
           for(let i=0;i<retained.length&&projected>this.maxBytes;){
             const row=retained[i];
-            if(await this.removeEntry(row,lease.guard,true)){projected-=row.bytes;retained.splice(i,1);pruned++;}
+            if(!protectedNames.has(row.name)&&await this.removeEntry(row,lease.guard,true)){projected-=row.bytes;retained.splice(i,1);pruned++;}
             else i++;
           }
         }
@@ -371,7 +476,7 @@ export class BoundedLocalStore {
         // Recheck the target before the atomic publication. Retry only the
         // same already-written snapshot on transient Windows conflicts.
         for(let attempt=0;;attempt++){
-          const current=await fs.lstat(dest).catch((e:NodeJS.ErrnoException)=>{if(e.code==='ENOENT')return null;throw e;});
+          const current=await statTarget(dest);
           if(current&&(!current.isFile()||current.isSymbolicLink()||!previous||signature(current)!==previous.signature)||!current&&previous)
             throw new AgentError('LOCAL_STORE_CONFLICT','Local store record changed before publication; retry after inspecting it.');
           await lease.guard();
@@ -394,11 +499,16 @@ export class BoundedLocalStore {
       // Same reconciled metadata, no second directory scan or ownership read.
       if(keep!==undefined){
         this.combinedRetentions++;
-        pruned+=(await this.trimRows(retained,category,keep,name,lease.guard)).removed;
+        const trimmed=await this.trimRows(retained,category,keep,protectedNames,lease.guard);
+        pruned+=trimmed.removed;projected-=trimmed.removedBytes;
+        entries=retained.filter(row=>!trimmed.removedNames.has(row.name));
+      }else entries=retained;
+      accountedBytes=projected;
+      publishedRows.push({bytes:current.size,pruned,metadata:metadata(id,published)});
       }
       this.lastPruned=Date.now();
       await this.accountCommitted(root,generation);
-      return {bytes:current.size,pruned,metadata:metadata(id,published)};
+      return publishedRows;
     }));
   }
   async get<T=unknown>(category:string,id:string):Promise<T|null>{
@@ -414,7 +524,7 @@ export class BoundedLocalStore {
         const raw=await fs.readFile(file,'utf8');
         const value=JSON.parse(raw) as T;
         // Bounded-rate access timestamps retain approximate LRU semantics.
-        if(category!=='recovery'){
+        if(category!=='recovery'&&!this.legacyJobs){
           if(Date.now()-st.mtimeMs>=30_000){
             // Byte totals do not change; keep eviction ordering conservative.
             await fs.utimes(file,new Date(),new Date()).catch(()=>{});
@@ -482,26 +592,26 @@ export class BoundedLocalStore {
         if(!row||row.signature!==signature(st))throw new AgentError('LOCAL_STORE_CONFLICT','Record changed before removal.');
       }
       const gen=await lease.mark();
-      if(!await this.removeEntry(row,lease.guard))throw new AgentError('LOCAL_STORE_CONFLICT','Record could not be safely removed.');
+      if(!await this.removeEntry(row,lease.guard,false,true))throw new AgentError('LOCAL_STORE_CONFLICT','Record could not be safely removed.');
       await this.accountCommitted(lease.root,gen);
     }));
   }
   async listMetadata(category:string,limit=100,filterId?:(id:string)=>boolean):Promise<LocalRecordMetadata[]>{
     if(!NAME.test(category))throw new AgentError('INVALID_ARGUMENT','Invalid local store category.');
-    const root=await this.ensure(),prefix=category+'--';
-    const {entries,incomplete}=await this.scan(root,prefix,id=>ID.test(id)&&(!filterId||filterId(id)));
+    const root=await this.ensure(),prefix=this.prefix(category);
+    const {entries,incomplete}=await this.scan(root,prefix,id=>this.validId(id)&&(!filterId||filterId(id)));
     this.requireComplete(incomplete);
     return entries.sort(newest).slice(0,Math.max(1,Math.min(limit,500))).map(e=>metadata(e.name.slice(prefix.length,-5),e));
   }
   async list<T=unknown>(category:string,limit=100,filterId?:(id:string)=>boolean):Promise<{id:string;value:T;mtimeMs:number;bytes:number}[]>{
     if(!NAME.test(category))throw new AgentError('INVALID_ARGUMENT','Invalid local store category.');
-    const root=await this.ensure(),prefix=category+'--';
-    const {entries}=await this.scan(root,prefix,filterId);
+    const root=await this.ensure(),prefix=this.prefix(category);
+    const {entries}=await this.scan(root,prefix,id=>this.validId(id)&&(!filterId||filterId(id)));
     const selected=entries.sort(newest).slice(0,Math.max(1,Math.min(limit,500)));
     const out:{id:string;value:T;mtimeMs:number;bytes:number}[]=[];
     for(const row of selected){
       const id=row.name.slice(prefix.length,-5);
-      if(!ID.test(id)||row.bytes>this.maxRecordBytes)continue;
+      if(!this.validId(id)||row.bytes>this.maxRecordBytes)continue;
       try{
         this.recordReads++;
         const value=JSON.parse(await fs.readFile(row.file,'utf8')) as T;
@@ -515,8 +625,8 @@ export class BoundedLocalStore {
     if(!NAME.test(category))throw new AgentError('INVALID_ARGUMENT','Invalid local store category.');
     retentionLimit(keep);
     return this.serial(()=>this.lease(async lease=>{
-      const {entries}=await this.accountingSnapshot(lease.root),prefix=category+'--';
-      if(entries.filter(e=>e.name.startsWith(prefix)&&ID.test(e.name.slice(prefix.length,-5))).length<=keep)return 0;
+      const {entries}=await this.accountingSnapshot(lease.root),prefix=this.prefix(category);
+      if(entries.filter(e=>e.name.startsWith(prefix)&&this.validId(e.name.slice(prefix.length,-5))).length<=keep)return 0;
       const gen=await lease.mark();
       const result=await this.trimRows(entries,category,keep,undefined,lease.guard);
       await this.accountCommitted(lease.root,gen);return result.removed;
@@ -524,6 +634,10 @@ export class BoundedLocalStore {
   }
   async prune():Promise<{bytes:number;records:number;removed:number;removedBytes:number}>{
     return this.serial(()=>this.lease(lease=>this.pruneLocked(lease)));
+  }
+  async pruneExisting(){
+    const st=await fs.lstat(this.root()).catch(e=>{if((e as NodeJS.ErrnoException).code==='ENOENT')return null;throw e;});
+    if(st?.isDirectory()&&!st.isSymbolicLink())return this.prune();
   }
   async status():Promise<StoreStatus>{
     const root=await this.ensure();
@@ -544,3 +658,4 @@ export const HARNESS_STATE_BYTES=30*1024*1024;
 export const SEMANTIC_CACHE_BYTES=64*1024*1024;
 export const harnessStateStore=new BoundedLocalStore('harness-vnext',HARNESS_STATE_BYTES,8*1024*1024);
 export const semanticCacheStore=new BoundedLocalStore('semantic-cache-v1',SEMANTIC_CACHE_BYTES,20*1024*1024);
+export const jobHistoryStore=new BoundedLocalStore('jobs',32*1024*1024,1024*1024,true);
