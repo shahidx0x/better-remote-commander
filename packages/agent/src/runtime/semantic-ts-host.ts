@@ -10,7 +10,7 @@ import {AgentError} from './errors.js';
 import {rootPath,projectPath,slash} from './workspace.js';
 import {pluginEnvironment} from '../plugins/plugin-environment.js';
 import {getCallContext,checkCancelled} from '../context.js';
-import {readBounded,sha256} from './file-safety.js';
+import {hashFileBounded} from './file-safety.js';
 import {pluginStartupAdmission} from './resource-admission.js';
 import {enabledByDefault} from './feature-defaults.js';
 import {observeManagedChild,stopManagedChild} from './process-termination.js';
@@ -140,7 +140,7 @@ export class SemanticTSManager {
   if(!TYPE_SCRIPT.test(file))
    throw new AgentError('SEMANTIC_LANGUAGE_UNSUPPORTED','Semantic mode currently supports saved TS/JS/TSX/JSX/MTS/CTS files only.');
   if(this.pending)throw new AgentError('SEMANTIC_BUSY','One semantic query is already active. Retry after it settles.',true);
-  const before=sha256(await readBounded(file,1024*1024));
+  const before=await hashFileBounded(file,1024*1024);
   const signal=getCallContext()?.signal;
   if(!this.proc||this.root!==root){
    const releaseStartup=await pluginStartupAdmission.acquire(signal,10000);
@@ -166,7 +166,7 @@ export class SemanticTSManager {
    }catch{this.failures++;this.stopped('Could not send semantic request to worker.');}
   });
   checkCancelled();
-  const after=sha256(await readBounded(file,1024*1024));
+  const after=await hashFileBounded(file,1024*1024);
   if(before!==after)throw new AgentError('FILE_CHANGED','Source file changed during semantic navigation. Re-read before using references.');
   if(JSON.stringify(reply).length>MAX_MESSAGE_CHARS)
    throw new AgentError('SEMANTIC_OUTPUT_TOO_LARGE','Semantic output exceeded its fixed result budget.');

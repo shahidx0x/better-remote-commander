@@ -28,8 +28,11 @@ async function sizeOf(root: string): Promise<number> {
     let total = 0, count = 0;
     const queue = [root];
     while (queue.length) {
-        for (const entry of await fs.readdir(queue.pop()!, { withFileTypes: true }).catch(() => [])) {
-            const file = path.join(entry.parentPath, entry.name);
+        const directory=queue.pop()!;
+        const stat=await fs.lstat(directory);
+        if(!stat.isDirectory()||stat.isSymbolicLink())throw new AgentError('UNSAFE_CACHE_ROOT','Scratch directory identity changed during accounting.');
+        for await (const entry of await fs.opendir(directory,{bufferSize:32})) {
+            const file = path.join(directory, entry.name);
             if (entry.isSymbolicLink())
                 continue;
             if (entry.isDirectory())
@@ -52,7 +55,9 @@ export async function pruneScratch(reserve = 0, now = Date.now()) {
         bytes: number;
         live: boolean;
     }[] = [];
-    for (const entry of await fs.readdir(root, { withFileTypes: true })) {
+    let scanned=0;
+    for await (const entry of await fs.opendir(root,{bufferSize:32})) {
+        if(++scanned>4096)throw new AgentError('SCRATCH_LIMIT','Owned scratch directory has too many entries; no cleanup was performed.');
         if (!entry.isDirectory() || !/^sandbox-\d+-[a-f0-9-]{36}$/.test(entry.name))
             continue;
         const file = path.join(root, entry.name), marker = await fs.readFile(path.join(file, '.owner.json'), 'utf8').catch(() => '');

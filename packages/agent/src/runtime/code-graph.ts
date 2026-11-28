@@ -76,6 +76,7 @@ const stamp = (s: import('node:fs').Stats) => `${s.size}:${s.mtimeMs}:${s.ctimeM
 const graphKey = (root: string) => process.platform === 'win32' ? root.toLowerCase() : root;
 export class CodeGraph {
     private projects = new Map<string, Graph>();
+    constructor(private readonly watchProjects=true){}
     invalidate(file?: string) {sharedProjectManifest.invalidate(file);for (const g of this.projects.values())
         if (!file || inside(g.root, file)) {
             g.dirty = true;
@@ -98,7 +99,7 @@ export class CodeGraph {
             g = { root, accessedAt: Date.now(), nodes: new Map(), edges: [], unresolved: [], files: [], listedAt: 0, dirty: true, version: 0, errors: [], partial: false, enumerationTruncated: false, scanned: 0, hits: 0, misses: 0, durationMs: 0, metadataBytes: 0,graphRevision:0,connectionMode:'full',connectionSources:0 };
             this.projects.set(key, g);
             const target = g;
-            try {
+            if(this.watchProjects)try {
                 g.watcher = watch(root, { recursive: true, persistent: false }, (_event, name) => { if (name && slash(String(name)).split('/').some(p => IGNORED_DIRS.includes(p)))
                     return; target.dirty = true; target.version++; sharedProjectManifest.invalidate(root);
                     // Reuse the existing project watcher; no new OS handles.

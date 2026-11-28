@@ -9,6 +9,7 @@ import { PluginAdmin } from './plugin-admin.js';
 import { isTermuxRuntime } from '../runtime/platform-capabilities.js';
 import {lightweightConcurrencyLimit} from '../runtime/parallel-capacity.js';
 import {systemPressureStatus} from '../runtime/system-pressure.js';
+import {inputByteAdmission,controlByteAdmission} from '../runtime/memory-admission.js';
 import { boundedAgentFrame,recordResultFrameQueued,prepareDurableResultFrame } from './result-budget.js';
 import { connectionHealth } from './connection-health.js';
 import { ResultSpool } from './result-spool.js';
@@ -116,17 +117,22 @@ export class WsClient {
       this.replayPending.set(id,ws);this.drainReplays();
      }
      return;
-   case 'call':await this.handleCall(msg,ws);return;
+   case 'call':await this.handleCall(msg,ws,raw.length);return;
    case 'plugin_admin':await this.plugins.handle(msg);return;
    case 'error':connectionHealth.record('relay_error',msg.code);this.log('error',`Relay error ${msg.code}`);if(msg.fatal)this.stop();return;
   }
  }
- private async handleCall(msg:CallMessage,ws:WebSocket):Promise<void>{
+ private async handleCall(msg:CallMessage,ws:WebSocket,wireBytes:number):Promise<void>{
   if(typeof msg.id!=='string'||msg.id.length>100||typeof msg.tool!=='string'||!msg.args||typeof msg.args!=='object'||Array.isArray(msg.args))return;
   if(this.settingsPaused){
    this.send({type:'result',id:msg.id,result:failure(new AgentError('SETTINGS_OPEN','Local connection settings are open; this call was not executed.',true),msg.id)},ws);
    return;
   }
+  // Cover receipt lookup, queueing, execution and result delivery. Reserve
+  // control separately so saturation cannot block ordinary cancellation.
+  let release:()=>void;
+  try{release=(['agent_status','cancel_operation','stop_search','force_terminate'].includes(msg.tool)?controlByteAdmission:inputByteAdmission).reserve(wireBytes*4+1024);}
+  catch(error){this.send({type:'result',id:msg.id,result:failure(error,msg.id)},ws);return;}
   this.callsInFlight++;
   try {
   const received=performance.now();let executionStarted=received;
@@ -169,7 +175,7 @@ export class WsClient {
   // Never route an old connection's result onto a new connection.
   if(this.ws===ws)this.send({type:'result',id:msg.id,result:out},ws,prepared);
   else connectionHealth.record('result_dropped','STALE_CONNECTION',this.callsInFlight);
-  } finally {this.callsInFlight--;}
+  } finally {this.callsInFlight--;release();}
  }
  private async probeResults(ws:WebSocket):Promise<void>{
   if(this.ws!==ws||!this.welcomed||ws.readyState!==WebSocket.OPEN||this.probing===ws)return;

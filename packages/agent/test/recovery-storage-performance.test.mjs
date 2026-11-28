@@ -37,9 +37,13 @@ test('incomplete enumeration and metadata failure reject before publication and 
  const store=new BoundedLocalStore('incomplete-fixture',1024*1024,128*1024);
  await store.put('row','one',{version:1});
  store.clearAccounting();
- const readdir=fs.readdir;
+ const opendir=fs.opendir;
  const extra=Array.from({length:4097},(_,i)=>({name:'noise-'+i,isFile:()=>false,isSymbolicLink:()=>false}));
- const stub=mock.method(fs,'readdir',async(...args)=>String(args[0])===store.root()?[...await readdir(...args),...extra]:readdir(...args));
+ const stub=mock.method(fs,'opendir',async(...args)=>{
+  const handle=await opendir(...args);
+  if(String(args[0])!==store.root())return handle;
+  return {async *[Symbol.asyncIterator](){yield* handle;yield* extra;}};
+ });
  try{await assert.rejects(store.put('row','one',{version:2},{keep:3}),{code:'LOCAL_STORE_SCAN_INCOMPLETE'});}
  finally{stub.mock.restore();}
  assert.deepEqual(await store.get('row','one'),{version:1});

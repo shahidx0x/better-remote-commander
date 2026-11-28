@@ -4,6 +4,7 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { AgentError } from './errors.js';
 import { checkCancelled, getCallContext } from '../context.js';
+import {hashByteAdmission,recoveryHashByteAdmission,reserveSourceBuffer} from './memory-admission.js';
 const locks = new Map<string, Promise<void>>();
 export const sha256 = (data: string | Buffer) => createHash('sha256').update(data).digest('hex');
 export async function lockKey(p: string): Promise<string> {
@@ -31,20 +32,58 @@ export async function withFileLocks<T>(paths: string[], fn: () => Promise<T>): P
 export async function readBounded(file: string, max = 8 * 1024 * 1024): Promise<Buffer> {
   checkCancelled();
   const fd = await fs.open(file, 'r');
+  let release:(()=>void)|undefined;
   try {
     const stat = await fd.stat();
     if (!stat.isFile()) throw new AgentError('NOT_A_FILE', 'Expected a regular file.');
     if (stat.size > max) throw new AgentError('FILE_TOO_LARGE', `File exceeds ${max} bytes; use ranged read_file instead.`);
     // Bounded even if another process grows the file after stat().
-    const buffer = Buffer.alloc(Math.min(stat.size + 1, max + 1));
+    const size=Math.min(stat.size+1,max+1);
+    release=reserveSourceBuffer(size);
+    const buffer = Buffer.alloc(size);
     let n = 0;
     while (n < buffer.length) { checkCancelled(); const r = await fd.read(buffer, n, buffer.length - n, n); if (!r.bytesRead) break; n += r.bytesRead; }
     if (n > stat.size || n > max) throw new AgentError('FILE_CHANGED', 'File grew while reading. Read again.', true);
     return buffer.subarray(0,n);
-  } finally { await fd.close(); }
+  } finally { try{await fd.close();}finally{release?.();} }
 }
+
+const HASH_CHUNK_BYTES=128*1024;
+let hashCalls=0,hashBytes=0,hashChunks=0,largestHashBuffer=0,hashFailures=0;
+export function streamingHashStatus(){return {hashCalls,hashBytes,hashChunks,largestHashBuffer,hashFailures,chunkBytes:HASH_CHUNK_BYTES};}
+const fileIdentity=(s:import('node:fs').Stats)=>[s.dev,s.ino,s.size,s.mtimeMs,s.ctimeMs,s.birthtimeMs].join(':');
+/** Hash exact bytes from a bounded descriptor. Metadata checks detect common
+ * growth, replacement and concurrent modification; not an atomic OS snapshot. */
+export async function hashFileBounded(file:string,max=8*1024*1024,allowCancelled=false):Promise<string>{
+ const check=()=>{if(!allowCancelled)checkCancelled();};
+ check();hashCalls++;
+ let fd:Awaited<ReturnType<typeof fs.open>>|undefined,release:(()=>void)|undefined;
+ try{
+  const before=await fs.lstat(file);
+  if(!before.isFile()||before.isSymbolicLink())throw new AgentError('NOT_A_FILE','Expected a regular non-symlink file.');
+  if(before.size>max)throw new AgentError('FILE_TOO_LARGE','File exceeds '+max+' bytes; use ranged read_file instead.');
+  fd=await fs.open(file,'r');
+  const opened=await fd.stat(),identity=fileIdentity(before);
+  if(!opened.isFile()||fileIdentity(opened)!==identity)throw new AgentError('FILE_CHANGED','File changed before hashing. Read again.',true);
+  const size=Math.min(HASH_CHUNK_BYTES,Math.max(1,before.size));
+  release=(allowCancelled?recoveryHashByteAdmission:hashByteAdmission).reserve(size+256);
+  const buffer=Buffer.allocUnsafe(size),digest=createHash('sha256');largestHashBuffer=Math.max(largestHashBuffer,size);
+  let offset=0;
+  while(offset<before.size){
+   check();const {bytesRead}=await fd.read(buffer,0,Math.min(buffer.length,before.size-offset),offset);
+   if(!bytesRead)throw new AgentError('FILE_CHANGED','File shrank while hashing. Read again.',true);
+   digest.update(buffer.subarray(0,bytesRead));offset+=bytesRead;hashChunks++;hashBytes+=bytesRead;
+  }
+  check();
+  if(fileIdentity(await fd.stat())!==identity||fileIdentity(await fs.lstat(file))!==identity)
+   throw new AgentError('FILE_CHANGED','File changed while hashing. Read again.',true);
+  return digest.digest('hex');
+ }catch(error){hashFailures++;throw error;}
+ finally{try{await fd?.close();}finally{release?.();}}
+}
+
 export async function assertHash(file: string, expected: string): Promise<void> {
-  const actual = sha256(await readBounded(file, 32 * 1024 * 1024));
+  const actual = await hashFileBounded(file,32*1024*1024);
   if (actual !== expected.toLowerCase()) throw new AgentError('FILE_CONFLICT', 'File changed since it was read. Re-read it before editing.');
 }
 export async function atomicWrite(file: string, data: string | Buffer, expectedHash?: string, allowCancelled = false): Promise<void> {
@@ -66,8 +105,8 @@ export async function atomicWrite(file: string, data: string | Buffer, expectedH
     try { await fd.writeFile(data); await fd.sync(); } finally { await fd.close(); }
     if (expectedHash) {
       // Rollback ignores cancellation but never overwrites an externally modified file.
-      const bytes = allowCancelled ? await fs.readFile(file) : await readBounded(file, 32 * 1024 * 1024);
-      if (sha256(bytes) !== expectedHash.toLowerCase()) throw new AgentError('FILE_CONFLICT', 'File changed before commit. No replacement was made.');
+      const actual=await hashFileBounded(file,allowCancelled?Number.MAX_SAFE_INTEGER:32*1024*1024,allowCancelled);
+      if (actual !== expectedHash.toLowerCase()) throw new AgentError('FILE_CONFLICT', 'File changed before commit. No replacement was made.');
     }
     if (!allowCancelled) checkCancelled();
     for (let attempt = 0; ; attempt++) {
@@ -76,7 +115,7 @@ export async function atomicWrite(file: string, data: string | Buffer, expectedH
         if (attempt >= 4 || !['EPERM','EACCES','EBUSY'].includes((err as NodeJS.ErrnoException).code ?? '')) throw err;
         await new Promise(r => setTimeout(r, 25 * (attempt + 1)));
         if (!allowCancelled) checkCancelled();
-        if (expectedHash && sha256(await fs.readFile(file)) !== expectedHash.toLowerCase()) throw new AgentError('FILE_CONFLICT', 'File changed while waiting for Windows to release it.');
+        if (expectedHash && (await hashFileBounded(file,allowCancelled?Number.MAX_SAFE_INTEGER:32*1024*1024,allowCancelled)) !== expectedHash.toLowerCase()) throw new AgentError('FILE_CONFLICT', 'File changed while waiting for Windows to release it.');
       }
     }
   } finally { await fs.unlink(temp).catch(() => {}); }

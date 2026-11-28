@@ -211,13 +211,15 @@ test('a duplicate remote mutation call ID after agent re-instantiation is never 
  };
  const first=new WsClient(opts);
  first.ws=socket;
- await first.handleCall({type:'call',id,tool:'run_command',args:{}},socket);
+ const message={type:'call',id,tool:'run_command',args:{}};
+ const wireBytes=Buffer.byteLength(JSON.stringify(message));
+ await first.handleCall(message,socket,wireBytes);
  assert.equal(runs,1);
  assert.equal(sent.at(-1).result.isError,false);
  assert.equal((await lookupCallOutcome(id)).outcome,'returned_success');
  const restarted=new WsClient(opts);
  restarted.ws=socket;
- await restarted.handleCall({type:'call',id,tool:'run_command',args:{}},socket);
+ await restarted.handleCall(message,socket,wireBytes);
  assert.equal(runs,1,'an identical remote call ID must not replay after restart');
  assert.equal(sent.at(-1).result.isError,true);
  assert.equal(sent.at(-1).result.structuredContent.error.code,'DUPLICATE_CALL');

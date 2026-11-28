@@ -25,10 +25,12 @@ export class CommandCpuAdmission {
   private expired=0;
   private rejected=0;
   private recentWaits:number[]=[];
+  private serviceMs=0;private slowStreak=0;private fastStreak=0;private serviceLimited=false;
+  private peakActive=0;private peakQueued=0;
   constructor(private readonly enabled:()=>boolean=()=>enabledByDefault('BRC_SHARED_CPU_BUDGET'),
       private readonly maxActive=1,private readonly lane='CPU: commands and parsers',
-      private readonly maxQueued=24,private readonly adaptiveCapacity?:()=>number){}
-  private capacity(){return Math.max(1,Math.min(this.maxActive,this.adaptiveCapacity?.()??this.maxActive));}
+      private readonly maxQueued=24,private readonly adaptiveCapacity?:()=>number,private readonly slowServiceThresholdMs?:number){}
+  private capacity(){return Math.max(1,Math.min(this.serviceLimited?1:this.maxActive,this.adaptiveCapacity?.()??this.maxActive));}
   status(){
     const sorted=[...this.recentWaits].sort((a,b)=>a-b);
     const percentile=(p:number)=>sorted.length?Math.round(sorted[Math.max(0,Math.ceil(sorted.length*p)-1)]):0;
@@ -36,7 +38,7 @@ export class CommandCpuAdmission {
     maxActive:this.maxActive,effectiveMaxActive:this.capacity(),maxQueued:this.maxQueued,lane:this.lane,
     completed:this.completed,cancelledQueued:this.cancelled,expiredQueued:this.expired,
     rejected:this.rejected,totalWaitMs:Math.round(this.totalWaitMs),maxWaitMs:Math.round(this.maxWaitMs),
-    waitP50Ms:percentile(.5),waitP95Ms:percentile(.95),waitSamples:this.recentWaits.length,
+    waitP50Ms:percentile(.5),waitP95Ms:percentile(.95),waitP99Ms:percentile(.99),waitSamples:this.recentWaits.length,peakActive:this.peakActive,peakQueued:this.peakQueued,serviceEwmaMs:Math.round(this.serviceMs),serviceLimited:this.serviceLimited,
     scope:'Default-on local permits; set the corresponding BRC_SHARED_*_BUDGET=0 to disable. Other execution paths keep their own limits; not an OS process, CPU or RSS quota.'};}
   private recordWait(ms:number){
     const waited=Math.max(0,ms);
@@ -46,10 +48,17 @@ export class CommandCpuAdmission {
     if(this.recentWaits.length>64)this.recentWaits.shift();
   }
   private release():()=>void{
-    let released=false;
+    let released=false;const acquired=performance.now();this.peakActive=Math.max(this.peakActive,this.active);
     return ()=>{
       if(released)return;
       released=true;this.active=Math.max(0,this.active-1);this.completed++;
+      if(this.slowServiceThresholdMs){
+        const elapsed=performance.now()-acquired;
+        this.serviceMs=this.completed===1?elapsed:this.serviceMs*.75+elapsed*.25;
+        if(elapsed>=this.slowServiceThresholdMs){this.slowStreak++;this.fastStreak=0;if(this.slowStreak>=3)this.serviceLimited=true;}
+        else if(elapsed<=this.slowServiceThresholdMs/2){this.fastStreak++;this.slowStreak=0;if(this.fastStreak>=4)this.serviceLimited=false;}
+        else{this.fastStreak=0;this.slowStreak=0;}
+      }
       this.drain();
     };
   }
@@ -97,7 +106,7 @@ export class CommandCpuAdmission {
       w.timeout=setTimeout(()=>fail(new AgentError('RESOURCE_ADMISSION_TIMEOUT',
         'Resource admission timed out ('+this.lane+'). No new task was started.'),true),wait);
       signal?.addEventListener('abort',w.abort,{once:true});
-      this.queue.push(w);
+      this.queue.push(w);this.peakQueued=Math.max(this.peakQueued,this.queue.length);
       if(signal?.aborted)w.abort();
       else this.drain();
     });
@@ -105,9 +114,10 @@ export class CommandCpuAdmission {
 }
 export const commandCpuAdmission=new CommandCpuAdmission();
 export const searchIoAdmission=new CommandCpuAdmission(
-  ()=>enabledByDefault('BRC_SHARED_IO_BUDGET'),2,'I/O: ripgrep sessions',16);
+  ()=>enabledByDefault('BRC_SHARED_IO_BUDGET'),2,'I/O: ripgrep sessions',16,
+  ()=>['high','critical'].includes(systemPressureStatus().level)?1:2);
 export const storageIoAdmission=new CommandCpuAdmission(
   ()=>enabledByDefault('BRC_SHARED_IO_BUDGET'),2,'I/O: agent-owned storage',64,
-  ()=>['high','critical'].includes(systemPressureStatus().level)?1:2);
+  ()=>['high','critical'].includes(systemPressureStatus().level)?1:2,150);
 export const pluginStartupAdmission=new CommandCpuAdmission(
   ()=>enabledByDefault('BRC_SHARED_PROCESS_START_BUDGET'),2,'process startup: local plugins',16);

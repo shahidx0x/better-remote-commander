@@ -16,7 +16,7 @@ const {configManager}=await import('../dist/core/config-manager.js');
 await configManager.setValue('allowedDirectories',[root]);
 const {callTool}=await import('../dist/dispatcher.js');
 const {BoundedLocalStore,jobHistoryStore,harnessStateStore,semanticCacheStore,processMayBeAlive}=await import('../dist/runtime/bounded-local-store.js');
-const {codeGraph}=await import('../dist/runtime/code-graph.js');
+const {codeGraph,CodeGraph}=await import('../dist/runtime/code-graph.js');
 const {projectIndex}=await import('../dist/runtime/project-index.js');
 const {readOnlyCoalescer}=await import('../dist/runtime/read-only-coalescer.js');
 const {beginDurableExecution,durablePrepareStep,durableSettleStep,finishDurableExecution}=await import('../dist/runtime/harness-vnext.js');
@@ -134,30 +134,29 @@ test('job output cursors return only new settled results and preserve full histo
 });
 
 test('graph resolves only changed import sources when provider topology is unchanged', {timeout:30000},async()=>{
+ const resolver=new CodeGraph(false);
+ try{
  const base=path.join(root,'graph');
  await write('graph/a.ts','export const a=1;\n');await write('graph/b.ts','export const b=2;\n');
  const f=await write('graph/consumer.ts','import {a} from "./a.js";\nexport const c=a;\n');
  for(let i=0;i<10;i++)await write('graph/filler'+i+'.ts','export const x'+i+'='+i+';\n');
- const graph=await codeGraph.get(base,30,undefined,true);
+ const graph=await resolver.get(base,30,undefined,true);
  assert.equal(graph.connectionMode,'full');assert.equal(graph.connectionSources,13);
- // This benchmark exercises the deterministic resolver; a watcher event
- // arriving during a build intentionally triggers the conservative full path.
- // Watcher-driven invalidation has its own integration coverage.
- graph.watcher?.close();graph.watcher=undefined;
- await new Promise(resolve=>setImmediate(resolve));
+ assert.equal(graph.partial,false,JSON.stringify(graph.errors));
  const rev=graph.graphRevision;
  await fs.writeFile(f,'import {b} from "./b.js";\nexport const c=b;\n');
- await new Promise(r=>setTimeout(r,75));codeGraph.invalidate(f);
- const changed=await codeGraph.get(base,30);
+ await new Promise(r=>setTimeout(r,75));resolver.invalidate(f);
+ const changed=await resolver.get(base,30);
  assert.equal(changed.connectionMode,'incremental');assert.equal(changed.connectionSources,1);assert.ok(changed.graphRevision>rev);
  assert.ok(changed.edges.some(e=>e.from==='consumer.ts'&&e.to==='b.ts'));
  assert.ok(!changed.edges.some(e=>e.from==='consumer.ts'&&e.to==='a.ts'));
  await fs.writeFile(f,'import {b} from "./b.js";\nexport const c=b+1;\n');
- await new Promise(r=>setTimeout(r,75));codeGraph.invalidate(f);
- const body=await codeGraph.get(base,30);assert.equal(body.connectionSources,0);
- await write('graph/new.ts','export const newFile=1;\n');await new Promise(r=>setTimeout(r,75));codeGraph.invalidate(base);
- const full=await codeGraph.get(base,30);assert.equal(full.connectionMode,'full');
+ await new Promise(r=>setTimeout(r,75));resolver.invalidate(f);
+ const body=await resolver.get(base,30);assert.equal(body.connectionSources,0);
+ await write('graph/new.ts','export const newFile=1;\n');await new Promise(r=>setTimeout(r,75));resolver.invalidate(base);
+ const full=await resolver.get(base,30);assert.equal(full.connectionMode,'full');
  console.log('BENCH graph import resolution: 13 -> 1 source; body-only edit -> 0 sources');
+ }finally{resolver.clear();}
 });
 
 test('direct duplicate source reads share native execution and permission is rechecked before delivery', {timeout:15000},async()=>{

@@ -6,7 +6,7 @@ import path from 'node:path';
 import {AgentError} from './errors.js';
 import type {ToolResult} from 'brc-shared';
 import {validatePath} from '../core/tools/filesystem.js';
-import {readBounded,sha256} from './file-safety.js';
+import {hashFileBounded} from './file-safety.js';
 
 const MAX_HASH_BYTES=8*1024*1024;
 const MAX_OBSERVATIONS=256;
@@ -42,7 +42,7 @@ async function hashFile(file:string):Promise<string|null|undefined>{
   const valid=await validatePath(file);
   const st=await fs.lstat(valid);
   if(!st.isFile()||st.isSymbolicLink()||st.size>MAX_HASH_BYTES)return undefined;
-  return sha256(await readBounded(valid,MAX_HASH_BYTES));
+  return await hashFileBounded(valid,MAX_HASH_BYTES);
  }catch(error){
   if((error as NodeJS.ErrnoException)?.code==='ENOENT')return null;
   return undefined;

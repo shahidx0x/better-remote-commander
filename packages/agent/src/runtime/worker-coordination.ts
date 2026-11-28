@@ -6,7 +6,7 @@ import type { ToolResult } from 'brc-shared';
 import type { z } from 'zod';
 import type { WorkspaceChangeSchema } from '../tools/workspace-batch.js';
 import { rootPath, projectPath, slash, sensitive, inside, IGNORED_DIRS } from './workspace.js';
-import { lockKey, sha256, readBounded } from './file-safety.js';
+import { lockKey, sha256, hashFileBounded } from './file-safety.js';
 import { AgentError, result, failure } from './errors.js';
 import { checkCancelled } from '../context.js';
 import { sourceCandidate } from './languages.js';
@@ -818,7 +818,7 @@ export class WorkerCoordinator {
             let actual = now.get(name);
             if (!actual) {
                 try {
-                    actual = sha256(await readBounded(await projectPath(p.root, name), 4 * 1024 * 1024));
+                    actual = await hashFileBounded(await projectPath(p.root,name),4*1024*1024);
                 }
                 catch (e) {
                     if ((e as NodeJS.ErrnoException).code !== 'ENOENT')

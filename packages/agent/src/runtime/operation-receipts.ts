@@ -10,6 +10,7 @@ import fs from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {mutationReceiptStore} from './bounded-local-store.js';
 import {AgentError} from './errors.js';
+import {hashFileBounded} from './file-safety.js';
 import {enabledByDefault} from './feature-defaults.js';
 
 const MAX_FILES=128,MAX_TOTAL=1024*1024,TTL_MS=7*24*60*60_000;
@@ -33,31 +34,16 @@ const boundedCode=(s:string)=>s.replace(/[^a-z0-9_-]/gi,'_').slice(0,48);
 async function fingerprint(paths:string[]):Promise<string[]>{
   const result:string[]=[];
   for(const p of paths.slice(0,6)){
-    let handle:Awaited<ReturnType<typeof fs.open>>|undefined;
     try{
       const link=await fs.lstat(p);
       if(!link.isFile()||link.isSymbolicLink()){result.push('not_regular_file');continue;}
       if(link.size>1024*1024){result.push('too_large_to_hash');continue;}
-      handle=await fs.open(p,'r');
-      const st=await handle.stat();
-      if(!st.isFile()||st.size>1024*1024){result.push('too_large_to_hash');continue;}
-      const identity=(s:import('node:fs').Stats)=>[s.dev,s.ino,s.size,s.mtimeMs,s.ctimeMs,s.birthtimeMs].join(':');
-      if(identity(link)!==identity(st)){result.push('changed_during_fingerprint');continue;}
-      // Read from the open descriptor with a hard allocation bound, even if
-      // another process grows the file after its first stat.
-      const bytes=Buffer.alloc(st.size);
-      let n=0;
-      while(n<st.size){
-        const got=await handle.read(bytes,n,st.size-n,n);
-        if(!got.bytesRead)break;
-        n+=got.bytesRead;
-      }
-      const after=await handle.stat();
-      if(n!==st.size||identity(after)!==identity(st)||identity(await fs.lstat(p))!==identity(st)){result.push('changed_during_fingerprint');continue;}
-      result.push(createHash('sha256').update(bytes).digest('hex'));
+      // Receipt settlement remains available after caller cancellation.
+      result.push(await hashFileBounded(p,1024*1024,true));
     }catch(e){
-      result.push((e as NodeJS.ErrnoException).code==='ENOENT'?'missing':'unavailable');
-    }finally{await handle?.close().catch(()=>{});}
+      const code=(e as NodeJS.ErrnoException).code;
+      result.push(code==='ENOENT'?'missing':code==='FILE_CHANGED'?'changed_during_fingerprint':code==='FILE_TOO_LARGE'?'too_large_to_hash':'unavailable');
+    }
   }
   return result;
 }

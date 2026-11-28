@@ -5,7 +5,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import {createHash,randomUUID} from 'node:crypto';
 import {harnessStateStore} from './bounded-local-store.js';
-import {readBounded} from './file-safety.js';
+import {hashFileBounded} from './file-safety.js';
 import {validatePath} from '../core/tools/filesystem.js';
 import {checkCancelled} from '../context.js';
 import {classifyHeavyCodeModeTask} from './heavy-task-policy.js';
@@ -47,7 +47,7 @@ async function hashState(file:string):Promise<HashState>{
  try{
   const valid=await validatePath(file);
   const st=await fs.lstat(valid);if(!st.isFile()||st.isSymbolicLink())return'unavailable';if(st.size>MAX_HASH_BYTES)return'too_large';
-  hashReads++;return digest(await readBounded(valid,MAX_HASH_BYTES));
+  hashReads++;return await hashFileBounded(valid,MAX_HASH_BYTES);
  }catch(e){checkCancelled();return (e as NodeJS.ErrnoException)?.code==='ENOENT'?'missing':'unavailable';}
 }
 async function load(root:string):Promise<EvidenceRecord>{

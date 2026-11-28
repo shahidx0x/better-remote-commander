@@ -8,6 +8,7 @@ import fs from 'node:fs/promises';
 import type {Stats} from 'node:fs';
 import os from 'node:os';
 import {storageIoAdmission} from './resource-admission.js';
+import {storageByteAdmission,recoveryByteAdmission} from './memory-admission.js';
 import lockfile from 'proper-lockfile';
 import path from 'node:path';
 import {randomBytes,createHash} from 'node:crypto';
@@ -321,7 +322,7 @@ export class BoundedLocalStore {
     this.scans++;
     const entries:Entry[]=[],orphanTemps:Entry[]=[];
     let limitHit=false,incomplete=false,count=0;
-    for(const dirent of await fs.readdir(root,{withFileTypes:true})){
+    for await(const dirent of await fs.opendir(root,{bufferSize:32})){
       if(dirent.name==='.brc-owned')continue;
       if(++count>MAX_SCAN){limitHit=true;incomplete=true;break;}
       if(!dirent.isFile()||dirent.isSymbolicLink())continue;
@@ -466,7 +467,8 @@ export class BoundedLocalStore {
     return {category,id,dest,name,bytes,keep,expectedRevision:options?.expectedRevision,fingerprint:options?.skipIdentical?(digest??createHash('sha256').update(bytes).digest('hex')):undefined};
   }
   async put(category:string,id:string,value:unknown,options?:LocalWriteOptions):Promise<Publication>{
-    return (await this.publish([this.prepare(category,id,value,options)]))[0];
+    const prepared=this.prepare(category,id,value,options),release=this.reservePublication(prepared);
+    try{return (await this.publish([prepared]))[0];}finally{release();}
   }
   /** One cooperative lease and generation for several independent atomic
    * publications. Not an all-or-nothing multi-file transaction. All targets
@@ -474,10 +476,21 @@ export class BoundedLocalStore {
    */
   async putBatch(writes:readonly LocalWrite[]):Promise<Publication[]>{
     if(!writes.length||writes.length>50)throw new AgentError('INVALID_ARGUMENT','Local store batch must contain 1-50 records.');
-    const prepared=writes.map(w=>this.prepare(w.category,w.id,w.value,w.options));
-    if(new Set(prepared.map(w=>w.name)).size!==prepared.length)throw new AgentError('INVALID_ARGUMENT','Duplicate local store batch target.');
-    if(prepared.reduce((n,w)=>n+w.bytes.length,0)>MAX_BATCH_BYTES)throw new AgentError('LOCAL_STORE_BATCH_TOO_LARGE','Local storage batch exceeds 8 MiB.');
-    return this.publish(prepared);
+    const prepared:PreparedWrite[]=[],releases:(()=>void)[]=[],names=new Set<string>();let total=0;
+    try{
+      for(const w of writes){const row=this.prepare(w.category,w.id,w.value,w.options);
+        if(names.has(row.name))throw new AgentError('INVALID_ARGUMENT','Duplicate local store batch target.');
+        total+=row.bytes.length;if(total>MAX_BATCH_BYTES)throw new AgentError('LOCAL_STORE_BATCH_TOO_LARGE','Local storage batch exceeds 8 MiB.');
+        releases.push(this.reservePublication(row));names.add(row.name);prepared.push(row);
+      }
+      return await this.publish(prepared);
+    }finally{for(const release of releases)release();}
+  }
+  private reservePublication(w:PreparedWrite){
+    // Bulk source indexes/output must not consume receipt/ledger capacity.
+    const bulk=this.family==='job-output'||this.family==='result-spool'||this.family==='terminal-journal'||this.name==='semantic-cache-v1'||
+      (this.name==='harness-vnext'&&['result','snippet','session','alias'].includes(w.category));
+    return (bulk?storageByteAdmission:recoveryByteAdmission).reserve(w.bytes.length+512);
   }
   private async publish(items:PreparedWrite[]):Promise<Publication[]>{
     return this.serial(()=>this.lease(async lease=>{

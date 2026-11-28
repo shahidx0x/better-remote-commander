@@ -8,7 +8,7 @@
  */
 import fs from 'node:fs/promises';
 import {validatePath} from '../core/tools/filesystem.js';
-import {readBounded,sha256} from './file-safety.js';
+import {hashFileBounded} from './file-safety.js';
 import {AgentError} from './errors.js';
 
 const CODE=/\.(?:[cm]?[jt]sx?|jsonc?|mdx?|ya?ml|toml|css|s[ac]ss|html|vue|svelte|py|rs|go|java|cs|c|cc|cpp|h|hpp|php|rb|sql|graphql|sh|ps1|cmd|bat|xml|ini|conf|lock)$/i;
@@ -41,7 +41,7 @@ export async function automaticSourcePrecondition(tool:string,args:Record<string
  try{
   const stat=await fs.stat(canonical);
   if(!stat.isFile()||stat.size>MAX_AUTO_BYTES)return undefined;
-  return {path:canonical,sha256:sha256(await readBounded(canonical,MAX_AUTO_BYTES))};
+  return {path:canonical,sha256:await hashFileBounded(canonical,MAX_AUTO_BYTES)};
  }catch(error){
   if((error as NodeJS.ErrnoException)?.code==='ENOENT')return undefined;
   throw error;

@@ -45,6 +45,7 @@ import {requireSourceObservation,sourceObservationMode,automaticSourcePreconditi
 import {compactDuplicatedToolText} from './runtime/result-presentation.js';
 import {readOnlyCoalescer} from './runtime/read-only-coalescer.js';
 import {recordToolPerformance} from './runtime/agent-performance.js';
+import {SOURCE_BUFFER_TOOLS,withSourceBufferScope} from './runtime/memory-admission.js';
 import {invalidateSemanticProject} from './runtime/semantic-project-search.js';
 import {inferProjectAffinity} from './runtime/project-affinity.js';
 import {runProjectPreflight} from './runtime/preflight-self-heal.js';
@@ -294,6 +295,7 @@ export async function callTool(name: string, args: Args): Promise<ToolResult> {
         }
       }
     };
+    const invokeHandler=(callArgs:Args)=>SOURCE_BUFFER_TOOLS.has(name)?withSourceBufferScope(async()=>await handler!(callArgs) as ToolResult):handler!(callArgs) as Promise<ToolResult>;
     const perform=async()=>{
       checkCancelled();
       // Idempotent appends reconcile a previously completed operation before
@@ -332,7 +334,7 @@ export async function callTool(name: string, args: Args): Promise<ToolResult> {
         }
         // Keep the validated hash authoritative for the whole mutation.
         return withCallContext({...parent,writePrecondition:{path:validated,sha256:checkedHash}},async()=>{
-          const response=await handler!(args) as ToolResult;
+          const response=await invokeHandler(args);
           if(!rebased||response.isError)return response;
           return {...response,
             content:[...response.content,{type:'text' as const,text:'[BRC] Stale hash safely refreshed: all exact text anchors were unique; unrelated changes were preserved.'}],
@@ -346,16 +348,16 @@ export async function callTool(name: string, args: Args): Promise<ToolResult> {
       if(!parent.depth&&name==='read_code_file'&&typeof args.path==='string'&&process.env.BRC_DIRECT_READ_COALESCE!=='0'){
         const original=args.path,canonical=await validatePath(original).catch(()=>undefined);
         // Preserve native missing-file and permission recovery diagnostics.
-        if(!canonical)return await handler!(args) as ToolResult;
+        if(!canonical)return await invokeHandler(args);
         const same=(a:string,b:string)=>process.platform==='win32'?a.toLowerCase()===b.toLowerCase():a===b;
         const callArgs={...args,path:canonical};
         const shared=await readOnlyCoalescer.run(name,callArgs,parent.signal,
-          signal=>withCallContext({...parent,signal},async()=>await handler!(callArgs) as ToolResult),'direct-native');
+          signal=>withCallContext({...parent,signal},()=>invokeHandler(callArgs)),'direct-native');
         checkCancelled();
         if(!shared.value.isError&&!same(await validatePath(original),canonical))throw new AgentError('FILE_CHANGED','Source path changed during shared read; request a fresh read.');
         return shared.value;
       }
-      return await handler!(args) as ToolResult;
+      return await invokeHandler(args);
     };
     const kind=executionKindForTool(name);
     mutationTargets=kind==='filesystem_mutation'
