@@ -13,7 +13,8 @@ import { sourceCandidate } from '../runtime/languages.js';
 import { codeGraph } from '../runtime/code-graph.js';
 import { discoverChecks, runProjectChecks, codingSession } from '../runtime/harness.js';
 import { AgentError, result, errorCode } from '../runtime/errors.js';
-import { atomicWrite, sha256, withFileLocks } from '../runtime/file-safety.js';
+import { atomicWrite, sha256, withFileLocks,readBounded,decodeCode } from '../runtime/file-safety.js';
+import {measureAsync,recordRangeReuse} from '../runtime/agent-performance.js';
 import { projectIndex } from '../runtime/project-index.js';
 import { searchManager } from '../core/search-manager.js';
 import { checkCancelled } from '../context.js';
@@ -58,9 +59,31 @@ async function projectMap(raw: unknown) {
 async function readRanges(raw: unknown) {
     const a = RangesSchema.parse(raw), files: Record<string, unknown>[] = [];
     let remaining = a.maxChars;
+    // Cache only within this call. Revalidate every requested path before
+    // reuse, preserving entry order and the original shared output budget.
+    // Retained snapshots are bounded; large files may be read again.
+    const cache=new Map<string,{path:string;sha256:string;lines:string[];estimatedBytes:number}>();
+    const CACHE_BYTES=8*1024*1024;
+    let retained=0;
     for (const f of a.files) {
         checkCancelled();
-        const data = await textFile(f.path, 8 * 1024 * 1024), lines = data.text.split('\n');
+        const valid=await validatePath(f.path),key=process.platform==='win32'?valid.toLowerCase():valid;
+        let data=cache.get(key);
+        if(data){recordRangeReuse();cache.delete(key);cache.set(key,data);}
+        else{
+            data=await measureAsync('rangeSourceRead',async()=>{
+                const bytes=await readBounded(valid,8*1024*1024),text=decodeCode(bytes),lines=text.split('\n');
+                return {path:valid,sha256:sha256(bytes),lines,estimatedBytes:text.length*2+lines.length*40+256};
+            });
+            if(data.estimatedBytes<=CACHE_BYTES){
+                while(retained+data.estimatedBytes>CACHE_BYTES&&cache.size){
+                    const oldest=cache.keys().next().value!;
+                    retained-=cache.get(oldest)!.estimatedBytes;cache.delete(oldest);
+                }
+                cache.set(key,data);retained+=data.estimatedBytes;
+            }
+        }
+        const lines=data.lines;
         const ranges = f.ranges.map(r => {
             if (r.endLine < r.startLine)
                 throw new AgentError('INVALID_RANGE', 'endLine must be >= startLine.');
@@ -73,7 +96,7 @@ async function readRanges(raw: unknown) {
         if (remaining <= 0)
             break;
     }
-    return result({ files, truncated: remaining <= 0 || files.length < a.files.length, lineNumbers: 'one-based, inclusive', note: 'Each file is read once per call. Hashes cover full raw files.' });
+    return result({ files, truncated: remaining <= 0 || files.length < a.files.length, lineNumbers: 'one-based, inclusive', note: 'Repeated ranges reuse bounded per-call snapshots. Hashes cover full raw files.' });
 }
 async function outline(raw: unknown) { const a = OutlineSchema.parse(raw), p = await parseCode(a.path), matches = p.symbols.filter(s => !a.query || s.qualifiedName.toLowerCase().includes(a.query.toLowerCase())); return result({ path: p.path, sha256: p.sha256, language: p.language, provider: p.provider, syntaxSupported: p.syntaxSupported, symbols: matches.slice(0, a.limit), imports: p.imports, syntax: p.diagnostics, truncated: p.truncated || matches.length > a.limit }); }
 async function findSymbols(raw: unknown) {

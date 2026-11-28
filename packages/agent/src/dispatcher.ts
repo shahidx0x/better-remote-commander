@@ -365,9 +365,17 @@ export async function callTool(name: string, args: Args): Promise<ToolResult> {
     }finally{
       // Invalidate after a failed/uncertain write too. A partial mutation
       // might have changed a file even if no successful reply was returned.
-      if(kind==='filesystem_mutation'){projectIndex.invalidate();codeGraph.invalidate();}
+      // Native multi-file editors own their locks, so their execution kind
+      // is external_mutation even though they also modify filesystem source.
+      // Never infer that a structural/uncertain edit was confined to one root.
+      const scoped=semanticTargets&&semanticTargets.every(target=>
+        !/(?:^|[\\/])(?:\.git|\.gitignore|\.ignore|\.rgignore|\.gitmodules|package\.json|pnpm-workspace\.yaml|tsconfig[^\\/]*\.json|jsconfig[^\\/]*\.json)(?:[\\/]|$)/i.test(target));
+      if(kind==='filesystem_mutation'||SEMANTIC_INVALIDATING_MUTATIONS.has(name)){
+        if(scoped){for(const target of semanticTargets!){projectIndex.invalidate(target);codeGraph.invalidate(target);}}
+        else{projectIndex.invalidate();codeGraph.invalidate();}
+      }
       if(SEMANTIC_INVALIDATING_MUTATIONS.has(name)){
-        if(semanticTargets)for(const target of semanticTargets)invalidateSemanticProject(target);
+        if(scoped)for(const target of semanticTargets!)invalidateSemanticProject(target);
         else invalidateSemanticProject();
       }
     }

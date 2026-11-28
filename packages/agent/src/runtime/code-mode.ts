@@ -39,6 +39,7 @@ import {adaptiveTaskConcurrency} from './task-parallelism.js';
 import {MAX_LIGHTWEIGHT_PARALLELISM} from './parallel-capacity.js';
 import {compactModelState} from './model-state-compression.js';
 import {SourceObservationLedger} from './stale-source-guard.js';
+import {measureAsync,recordDuration} from './agent-performance.js';
 import {checkpointRecoveryCapsule,latestRecoveryCapsule,type RecoveryStatus} from './recovery-capsule.js';
 import {adaptiveToolBudget,projectAdaptiveToolResult,adaptiveFinalText,compactStructured} from './adaptive-result-budget.js';
 import {getVerificationEvidence,isTrackedMutation,isVerificationOperation} from './verification-evidence.js';
@@ -401,7 +402,7 @@ export async function executeCodeMode(
   const started=Date.now();
 
   let durability:Awaited<ReturnType<typeof beginDurableExecution>>;
-  try{durability=await beginDurableExecution(input.source,parent?.id??workflowId);}
+  try{durability=await measureAsync('durableLookup',()=>beginDurableExecution(input.source,parent?.id??workflowId));}
   catch(error){
     schedulerLease.release();
     return blocked('CODE_MODE_DURABILITY_UNAVAILABLE',
@@ -438,13 +439,13 @@ export async function executeCodeMode(
       const step=[...steps].reverse().find(s=>s.outcome==='uncertain');
       return step?{index:steps.lastIndexOf(step),tool:step.tool,code:step.errorCode}:undefined;
     })();
-    return checkpointRecoveryCapsule({
+    return measureAsync('recoveryCheckpoint',()=>checkpointRecoveryCapsule({
       id:execution.id,workflowId,executionId:execution.id,status,
       projects:[...projectKeys],touchedPaths:[...touchedPaths],pendingJobs,
       ...(lastSafe?{lastSafeStep:{index:steps.lastIndexOf(lastSafe),tool:lastSafe.tool,outcome:lastSafe.outcome}}:{}),
       ...(uncertain?{uncertainMutation:uncertain}:{}),
       rollbackSnapshotIds:[...rollbackSnapshotIds],verification:verificationSummary(),
-    });
+    }));
   };
   const modelState=(status:string,outputTruncated=false)=>compactModelState({
     workflowId,status,steps,pendingJobs,retries:trace.record.retries,
@@ -582,7 +583,7 @@ export async function executeCodeMode(
       const executeCore=async(sharedSignal:AbortSignal)=>{
         const permit=circuitBreakers.before(name,lifecycle.args);
         try{
-          const executed=await executeWithSafeRetry(name,readOnly,()=>rawInvoke(sharedSignal),trace);
+          const executed=await executeWithSafeRetry(name,readOnly,()=>measureAsync('nativeToolExecution',()=>rawInvoke(sharedSignal)),trace);
           const response=executed.result;
           const meta=(response.structuredContent??{}) as Record<string,unknown>;
           const errorMeta=meta.error as {code?:unknown;message?:unknown}|undefined;
@@ -638,7 +639,7 @@ export async function executeCodeMode(
       const code=typeof error?.code==='string'?error.code:nestedFailed?'PARALLEL_CALL_FAILED':'TOOL_FAILED';
       const jobId=typeof meta.jobId==='string'?meta.jobId:undefined;
       const status=response.isError||nestedFailed?'error':pending?'pending':'ok';
-      const {value,truncated,handle}=await toolReply(response,name,resultMemo);
+      const {value,truncated,handle}=await measureAsync('resultProjection',()=>toolReply(response,name,resultMemo));
       if(handle){
         continuationHandles.set(handle.id,handle);
         consumedContinuationHandles.delete(handle.id);
@@ -1251,7 +1252,7 @@ export async function executeCodeMode(
         const capsuleStatus:RecoveryStatus=status==='completed'
           ?(pendingJobs.length?'pending':'completed'):status;
         const writes:Promise<unknown>[]=[
-          finishDurableExecution(execution,status,result,trace),
+          measureAsync('durableFinish',()=>finishDurableExecution(execution,status,result,trace)),
           checkpointRecovery(capsuleStatus),
         ];
         if(activeProjectSessionId&&projectObservations.length)
@@ -1278,6 +1279,7 @@ export async function executeCodeMode(
       timer=setTimeout(()=>stop('CODE_MODE_TIMEOUT',
         'The Code Mode deadline expired. Use spawn_job for a long build or test.'),input.max_runtime_ms);
 
+      const workerStarted=performance.now();let firstMessage=true;
       try{
         worker=new Worker(new URL('./code-mode-worker.js',import.meta.url),{
           workerData:{source:input.source,deadline:Date.now()+input.max_runtime_ms},
@@ -1290,6 +1292,7 @@ export async function executeCodeMode(
         return;
       }
       worker.on('message',async (message:WorkerMessage)=>{
+        if(firstMessage){firstMessage=false;recordDuration('workerFirstMessage',performance.now()-workerStarted);}
         if(settled)return;
         if(message?.type==='rpc'){
           void handleRpc(message.request).then(reply=>{

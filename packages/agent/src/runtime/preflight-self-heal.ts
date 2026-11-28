@@ -6,6 +6,7 @@ import path from 'node:path';
 import {execFile} from 'node:child_process';
 import {workerCoordinator} from './worker-coordination.js';
 import {healWorkerWorktreeMetadata} from './worker-worktrees.js';
+import {measureAsync} from './agent-performance.js';
 
 type Intent='read'|'mutation'|'heavy';
 export interface ProjectPreflight {
@@ -16,16 +17,19 @@ export interface ProjectPreflight {
   warnings:string[];
   healed:string[];
   diskFreeBytes?:number;
-  git:{available:boolean;root?:string;dirty?:boolean};
+  git:{available:boolean;checked?:boolean;root?:string;dirty?:boolean};
+  checkMode?:'light-read'|'full';
   packageManager:string|null;
   packageManagerAvailable:boolean|null;
   checkedAt:number;
 }
 const CACHE_MS=30_000;
 const cache=new Map<string,{at:number;value:ProjectPreflight}>();
-let runs=0,cacheHits=0,heals=0;
+const inflight=new Map<string,Promise<ProjectPreflight>>();
+let runs=0,cacheHits=0,heals=0,lightRuns=0,fullRuns=0,joined=0,commandProbes=0;
 
 function exec(exe:string,args:string[],cwd?:string,timeout=2500):Promise<string>{
+  commandProbes++;
   return new Promise((resolve,reject)=>execFile(exe,args,{cwd,timeout,windowsHide:true,maxBuffer:512*1024},
     (error,stdout,stderr)=>error?reject(new Error(String(stderr||error.message).slice(0,500))):resolve(String(stdout))));
 }
@@ -48,10 +52,28 @@ async function detectPackageManager(root:string){
   return null;
 }
 export async function runProjectPreflight(root:string,intent:Intent='read'):Promise<ProjectPreflight>{
-  const project=path.resolve(root),key=(process.platform==='win32'?project.toLowerCase():project)+'|'+intent;
+  const project=path.resolve(root);
+  const light=intent==='read'&&process.env.BRC_LIGHT_READ_PREFLIGHT!=='0';
+  const key=(process.platform==='win32'?project.toLowerCase():project)+'|'+intent+'|'+(light?'light':'full');
   const saved=cache.get(key);
   if(saved&&Date.now()-saved.at<CACHE_MS){cacheHits++;return saved.value;}
+  const existing=inflight.get(key);
+  if(existing){joined++;return existing;}
+  const task=measureAsync(light?'preflightRead':'preflightFull',async()=>{
+    const value=await inspectProject(project,intent,light);
+    cache.set(key,{at:Date.now(),value});
+    if(cache.size>128){
+      const oldest=[...cache.entries()].sort((a,b)=>a[1].at-b[1].at).slice(0,cache.size-128);
+      for(const [k] of oldest)cache.delete(k);
+    }
+    return value;
+  });
+  if(inflight.size<128)inflight.set(key,task);
+  try{return await task;}finally{if(inflight.get(key)===task)inflight.delete(key);}
+}
+async function inspectProject(project:string,intent:Intent,light:boolean):Promise<ProjectPreflight>{
   runs++;
+  if(light)lightRuns++;else fullRuns++;
   const warnings:string[]=[],healed:string[]=[];
   let ok=true,safeToMutate=true,safeForHeavy=true,diskFreeBytes:number|undefined;
   const stat=await fs.stat(project).catch(()=>null);
@@ -67,6 +89,10 @@ export async function runProjectPreflight(root:string,intent:Intent='read'):Prom
       else if(diskFreeBytes<1024*1024*1024){warnings.push('Disk space is below 1 GiB; large builds may fail.');}
     }catch{}
   }
+  // Readiness for reads is not authorization or readiness for writes.
+  // Keep actual file-access validation in the original tool dispatcher.
+  if(light)return {project,ok,safeToMutate:false,safeForHeavy:false,warnings,healed,diskFreeBytes,
+    git:{available:false,checked:false},checkMode:'light-read',packageManager:null,packageManagerAvailable:null,checkedAt:Date.now()};
   try{
     const removed=workerCoordinator.prune();
     if(removed>0){healed.push('Pruned '+removed+' expired/idle agent worker plan(s).');heals+=removed;}
@@ -80,7 +106,7 @@ export async function runProjectPreflight(root:string,intent:Intent='read'):Prom
   }
 
   const gitAvailable=await commandExists('git');
-  const git:{available:boolean;root?:string;dirty?:boolean}={available:gitAvailable};
+  const git:{available:boolean;checked:boolean;root?:string;dirty?:boolean}={available:gitAvailable,checked:true};
   if(gitAvailable&&stat){
     try{
       const top=(await exec('git',['rev-parse','--show-toplevel'],project)).trim();
@@ -98,16 +124,11 @@ export async function runProjectPreflight(root:string,intent:Intent='read'):Prom
   if(intent==='mutation'&&!safeToMutate)ok=false;
   if(intent==='heavy'&&!safeForHeavy)ok=false;
 
-  const value:ProjectPreflight={project,ok,safeToMutate,safeForHeavy,warnings,healed,diskFreeBytes,
-    git,packageManager,packageManagerAvailable,checkedAt:Date.now()};
-  cache.set(key,{at:Date.now(),value});
-  if(cache.size>128){
-    const oldest=[...cache.entries()].sort((a,b)=>a[1].at-b[1].at).slice(0,cache.size-128);
-    for(const [k] of oldest)cache.delete(k);
-  }
-  return value;
+  return {project,ok,safeToMutate,safeForHeavy,warnings,healed,diskFreeBytes,
+    git,checkMode:'full',packageManager,packageManagerAvailable,checkedAt:Date.now()};
 }
 export function projectPreflightStatus(){
-  return {runs,cacheHits,heals,cacheEntries:cache.size,cacheTtlMs:CACHE_MS,
+  return {runs,cacheHits,heals,lightRuns,fullRuns,joined,commandProbes,inflight:inflight.size,cacheEntries:cache.size,cacheTtlMs:CACHE_MS,
+    lightReadEnabled:process.env.BRC_LIGHT_READ_PREFLIGHT!=='0',
     policy:'Self-healing is agent-owned only: expired worker plans/claims and temporary-worktree metadata. No dependency install, Git reset, user-file deletion, or source edit is automatic.'};
 }

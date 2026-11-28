@@ -1,0 +1,23 @@
+/** Fixed-size process-local timings. No paths, commands, source, or guest data. */
+type Phase='durableLookup'|'durableFinish'|'recoveryCheckpoint'|'preflightRead'|'preflightFull'|'nativeToolExecution'|'resultProjection'|'workerFirstMessage'|'rangeSourceRead';
+type Metric={count:number;thrown:number;totalMs:number;maxMs:number};
+const metrics=new Map<Phase,Metric>();
+let rangeReuses=0;
+export function recordDuration(phase:Phase,ms:number,thrown=false){
+ const row=metrics.get(phase)??{count:0,thrown:0,totalMs:0,maxMs:0};
+ const elapsed=Math.max(0,ms);
+ row.count++;if(thrown)row.thrown++;row.totalMs+=elapsed;row.maxMs=Math.max(row.maxMs,elapsed);
+ metrics.set(phase,row);
+}
+export async function measureAsync<T>(phase:Phase,fn:()=>Promise<T>):Promise<T>{
+ const start=performance.now();let threw=false;
+ try{return await fn();}catch(error){threw=true;throw error;}
+ finally{recordDuration(phase,performance.now()-start,threw);}
+}
+export function recordRangeReuse(){rangeReuses++;}
+export function agentPerformanceStatus(){
+ const round=(n:number)=>Math.round(n*100)/100;
+ return {scope:'process-local',rangeReuses,
+  phases:[...metrics].map(([phase,m])=>({phase,count:m.count,thrown:m.thrown,totalMs:round(m.totalMs),meanMs:round(m.totalMs/m.count),maxMs:round(m.maxMs)})).sort((a,b)=>b.totalMs-a.totalMs),
+  note:'Aggregate elapsed times; concurrent phases can overlap. workerFirstMessage includes guest startup and work before its first message. thrown counts exceptions, not all tool-level errors.'};
+}

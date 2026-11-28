@@ -193,7 +193,12 @@ export async function beginDurableExecution(source:string,invocationKey?:string)
   execution:DurableExecution;trace:WorkflowTrace;resumed:boolean;
 }>{
   const sourceHash=hash(source);
-  const records=await harnessStateStore.list<DurableExecution>('execution',64);
+  // New execution filenames carry a non-secret invocation/source fingerprint.
+  // Filter before stat/JSON reads. Legacy UUIDs remain eligible for recovery,
+  // and a caller without an invocation key keeps the original lookup path.
+  const prefix=invocationKey?'v2-'+hash(JSON.stringify([sourceHash,invocationKey])).slice(0,32)+'-':undefined;
+  const records=await harnessStateStore.list<DurableExecution>('execution',64,
+    prefix?id=>!/^v2-[a-f0-9]{32}-[a-f0-9-]{36}$/i.test(id)||id.startsWith(prefix):undefined);
   const now=Date.now();
   const candidates=records.filter(r=>r.value?.version===VERSION&&r.value.sourceHash===sourceHash&&
     (r.value.status==='running'||(r.value.status==='uncertain'&&
@@ -211,7 +216,7 @@ export async function beginDurableExecution(source:string,invocationKey?:string)
     await harnessStateStore.put('execution',execution.id,execution);
     return {execution,trace,resumed:true};
   }
-  const id=randomUUID(),traceId=randomUUID();
+  const id=(prefix??'')+randomUUID(),traceId=randomUUID();
   const execution:DurableExecution={
     version:VERSION,id,invocationKey,sourceHash,source,createdAt:now,touchedAt:now,status:'running',
     traceId,cursor:0,steps:[],namedSteps:{},
@@ -502,6 +507,7 @@ export async function harnessVNextStatus(){
   ]);
   return {
     enabled:true,store,semantic,
+    storageTelemetry:harnessStateStore.telemetry(),
     durableCodeMode:{ttlMs:EXECUTION_TTL,maxLedgerSteps:MAX_LEDGER_STEPS,
       recent:executions.map(x=>({id:x.value.id,status:x.value.status,touchedAt:x.value.touchedAt,steps:x.value.steps.length}))},
     snippets:{max:MAX_SNIPPETS,recent:snippets.map(x=>({id:x.value.id,name:x.value.name,uses:x.value.uses,automatic:x.value.automatic}))},

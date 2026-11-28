@@ -22,6 +22,8 @@ import { checkCancelled, getCallContext, withCallContext } from '../context.js';
 import {DEFAULT_READ_CHARS} from '../runtime/read-budget.js';
 import {ContextReceiptSchema,sourcePageReceipt} from '../runtime/context-reuse.js';
 import {recoverEditAnchor} from '../runtime/edit-recovery.js';
+import {agentPerformanceStatus} from '../runtime/agent-performance.js';
+import {harnessStateStore,semanticCacheStore} from '../runtime/bounded-local-store.js';
 import {sourcePageCacheGet,sourcePageCachePut,sourcePageCacheStatus} from '../runtime/source-page-cache.js';
 import {sensitive} from '../runtime/workspace.js';
 
@@ -32,7 +34,7 @@ const EditFilesSchema = z.object({ files:z.array(z.object({ path:z.string().min(
 const VerifySchema = z.object({ cwd:z.string().min(1), commands:z.array(z.object({ name:z.string().min(1).max(80), command:z.string().min(1).max(10000).optional(), program:z.string().min(1).max(1000).optional(), args:z.array(z.string().max(2000)).max(100).default([]) }).refine(a=>!!a.command !== !!a.program, {message:'Supply command OR program/args, not both.'})).min(1).max(5), timeout_ms:z.number().int().min(1000).max(110000).default(110000), stopOnFailure:z.boolean().default(true) });
 const IndexSchema = z.object({ path:z.string().min(1), action:z.enum(['enable','refresh','query','disable']).default('query'), query:z.string().max(1000).default(''), watch:z.boolean().default(true), limit:z.number().int().min(1).max(1000).default(100) });
 const CancelSchema = z.object({ callId:z.string().min(1).max(100) });
-const StatusSchema = z.object({lookupCallId:z.string().min(8).max(100).optional()});
+const StatusSchema = z.object({lookupCallId:z.string().min(8).max(100).optional(),performanceOnly:z.boolean().optional().describe('RAM counters only.')});
 import { BatchSchema, runBatch } from '../runtime/fast-batch.js';
 export { BatchSchema, runBatch };
 import { cacheStatus } from '../runtime/resource-limits.js';
@@ -284,7 +286,8 @@ export const CODING_TOOL_HANDLERS:Record<string,(args:Record<string,unknown>)=>P
     // A call's durable metadata is queried separately from the large live
     // diagnostics. This never replays an execution or returns old tool output.
     if(a.lookupCallId)return result({...await lookupCallOutcome(a.lookupCallId)});
-    return result({callOutcomes:callOutcomeStatus(),operations:operationStatus(),latency:activity.metrics(),executionKernel:executionKernelStatus(),loopGuard:repeatFailureGuard.status(),workerPlanCheckpoints:workerPlanCheckpointStatus(),commandEnvironment:commandEnvironmentStatus(),sourceObservations:sourceObservationStatus(),sourcePageCache:sourcePageCacheStatus(),resultPresentation:resultPresentationStatus(),responseWire:resultFrameTelemetry(),resourceLanes:{cpu:commandCpuAdmission.status(),searchIo:searchIoAdmission.status(),pluginStartup:pluginStartupAdmission.status()},commandCpuBudget:commandCpuAdmission.status(),
+    if(a.performanceOnly)return result({performance:agentPerformanceStatus(),preflight:projectPreflightStatus(),storage:{harness:harnessStateStore.telemetry(),semantic:semanticCacheStore.telemetry()},sourcePageCache:sourcePageCacheStatus()});
+    return result({callOutcomes:callOutcomeStatus(),operations:operationStatus(),latency:activity.metrics(),executionKernel:executionKernelStatus(),loopGuard:repeatFailureGuard.status(),workerPlanCheckpoints:workerPlanCheckpointStatus(),commandEnvironment:commandEnvironmentStatus(),sourceObservations:sourceObservationStatus(),sourcePageCache:sourcePageCacheStatus(),performance:agentPerformanceStatus(),resultPresentation:resultPresentationStatus(),responseWire:resultFrameTelemetry(),resourceLanes:{cpu:commandCpuAdmission.status(),searchIo:searchIoAdmission.status(),pluginStartup:pluginStartupAdmission.status()},commandCpuBudget:commandCpuAdmission.status(),
     managedActivity:{terminalSessions:terminalManager.listActiveSessions().length,
       ripgrepProcesses:searchManager.getActiveSessionCount(),
       searchDedup:searchManager.dedupStatus(),

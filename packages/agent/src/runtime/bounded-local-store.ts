@@ -36,6 +36,13 @@ export class BoundedLocalStore {
   private removedRecords=0;
   private removedBytes=0;
   private scanLimitHit=false;
+  private scans=0;
+  private metadataChecks=0;
+  private recordReads=0;
+  private recordWrites=0;
+  private quotaSorts=0;
+  private filteredNames=0;
+  telemetry(){return {scans:this.scans,metadataChecks:this.metadataChecks,recordReads:this.recordReads,recordWrites:this.recordWrites,quotaSorts:this.quotaSorts,filteredNames:this.filteredNames};}
   constructor(
     readonly name:string,
     readonly maxBytes:number,
@@ -70,7 +77,8 @@ export class BoundedLocalStore {
     if(marker!==OWNER)throw new AgentError('UNOWNED_CACHE_ROOT','Refusing to modify an unrecognized local agent store.');
     return root;
   }
-  private async entries(root:string):Promise<Entry[]>{
+  private async entries(root:string,prefix='',filterId?:(id:string)=>boolean):Promise<Entry[]>{
+    this.scans++;
     const out:Entry[]=[];
     this.scanLimitHit=false;
     let count=0;
@@ -78,8 +86,10 @@ export class BoundedLocalStore {
       if(dirent.name==='.brc-owned')continue;
       if(++count>MAX_SCAN){this.scanLimitHit=true;break;}
       if(!dirent.isFile()||dirent.isSymbolicLink()||!dirent.name.endsWith('.json'))continue;
+      if(prefix&&(!dirent.name.startsWith(prefix)||(filterId&&!filterId(dirent.name.slice(prefix.length,-5))))){this.filteredNames++;continue;}
       const file=path.join(root,dirent.name);
       try{
+        this.metadataChecks++;
         const st=await fs.lstat(file);
         if(st.isFile()&&!st.isSymbolicLink())out.push({file,name:dirent.name,bytes:st.size,mtimeMs:st.mtimeMs});
       }catch{}
@@ -93,8 +103,10 @@ export class BoundedLocalStore {
       const bytes=entries.reduce((n,e)=>n+e.bytes,0);
       return {bytes,records:entries.length,removed:0,removedBytes:0};
     }
-    entries.sort((a,b)=>a.mtimeMs-b.mtimeMs||a.name.localeCompare(b.name));
     let bytes=entries.reduce((n,e)=>n+e.bytes,0),removed=0,removedBytes=0;
+    // Every publication still checks the full quota; sorting is needed only
+    // when actual eviction is necessary.
+    if(bytes>this.maxBytes){this.quotaSorts++;entries.sort((a,b)=>a.mtimeMs-b.mtimeMs||a.name.localeCompare(b.name));}
     for(const entry of entries){
       if(bytes<=this.maxBytes)break;
       if(protect&&path.resolve(entry.file)===path.resolve(protect))continue;
@@ -138,6 +150,7 @@ export class BoundedLocalStore {
           }
         }
       }finally{await fs.unlink(temp).catch(()=>{});}
+      this.recordWrites++;
       const pruned=await this.pruneLocked(dest);
       const current=await fs.stat(dest).catch(()=>null);
       if(!current){
@@ -156,6 +169,7 @@ export class BoundedLocalStore {
     try{
       const st=await fs.lstat(file);
       if(!st.isFile()||st.isSymbolicLink()||st.size>this.maxRecordBytes)return null;
+      this.recordReads++;
       const raw=await fs.readFile(file,'utf8');
       const value=JSON.parse(raw) as T;
       // Finish the metadata handle before a caller immediately replaces this
@@ -167,17 +181,18 @@ export class BoundedLocalStore {
   async remove(category:string,id:string):Promise<void>{
     await this.serial(async()=>{await fs.unlink(this.file(category,id)).catch(()=>{});});
   }
-  async list<T=unknown>(category:string,limit=100):Promise<{id:string;value:T;mtimeMs:number;bytes:number}[]>{
+  async list<T=unknown>(category:string,limit=100,filterId?:(id:string)=>boolean):Promise<{id:string;value:T;mtimeMs:number;bytes:number}[]>{
     if(!NAME.test(category))throw new AgentError('INVALID_ARGUMENT','Invalid local store category.');
     const root=await this.ensure();
     const prefix=category+'--';
-    const entries=(await this.entries(root)).filter(e=>e.name.startsWith(prefix))
+    const entries=(await this.entries(root,prefix,filterId))
       .sort((a,b)=>b.mtimeMs-a.mtimeMs).slice(0,Math.max(1,Math.min(limit,500)));
     const out:{id:string;value:T;mtimeMs:number;bytes:number}[]=[];
     for(const entry of entries){
       const id=entry.name.slice(prefix.length,-5);
       if(!ID.test(id))continue;
       try{
+        this.recordReads++;
         const value=JSON.parse(await fs.readFile(entry.file,'utf8')) as T;
         out.push({id,value,mtimeMs:entry.mtimeMs,bytes:entry.bytes});
       }catch{}
