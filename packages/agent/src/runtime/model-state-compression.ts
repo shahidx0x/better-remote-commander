@@ -48,6 +48,8 @@ export function compactModelState(input:{
     counts.set(s.tool,row);
   }
   const failed=input.steps.filter(s=>s.outcome==='error'||s.outcome==='uncertain');
+  const errorGroups=new Map<string,{tool:string;code:string;outcome:string;count:number}>();
+  for(const s of failed){const code=s.errorCode??'TOOL_FAILED',key=JSON.stringify([s.tool,code,s.outcome]);const row=errorGroups.get(key)??{tool:s.tool,code,outcome:s.outcome,count:0};row.count++;errorGroups.delete(key);errorGroups.set(key,row);}
   const projects=unique(input.steps.map(s=>s.projectKey).filter((x):x is string=>!!x),8);
   const preflights=(input.preflights??[]).slice(0,8).map(p=>({
     project:p.project,ok:p.ok,
@@ -72,7 +74,7 @@ export function compactModelState(input:{
     },
     tools:[...counts.entries()].sort((a,b)=>b[1].calls-a[1].calls||a[0].localeCompare(b[0]))
       .slice(0,16).map(([tool,v])=>({tool,...v})),
-    errors:failed.slice(-8).map(s=>({tool:s.tool,code:s.errorCode??'TOOL_FAILED',outcome:s.outcome})),
+    errors:[...errorGroups.values()].slice(-8).map(({count,...row})=>({...row,...(count>1?{count}:{})})),
     pendingJobs:unique(input.pendingJobs,16),projects,
     touchedPaths:unique(input.touchedPaths??[],24),
     preflight:preflights,

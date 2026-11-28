@@ -338,6 +338,7 @@ export async function callTool(name: string, args: Args): Promise<ToolResult> {
       ?[args.file_path,args.path,args.source,args.destination,args.outputPath]
         .filter((p):p is string=>typeof p==='string'&&!!p)
       :[];
+    let semanticTargets:string[]|undefined;
     try{
       // Nested/batched tools may share the remote call ID. Give each
       // individual execution a unique receipt identity to avoid collisions.
@@ -345,11 +346,30 @@ export async function callTool(name: string, args: Args): Promise<ToolResult> {
       out=await executeToolKernel({name,callId:parent.id+':'+randomUUID(),kind,
         paths:mutationTargets,preflight,perform,
         recordReceipt:MUTATIONS.has(name)||RECEIPT_ONLY_MUTATIONS.has(name)});
+      // Only confirmed native file mutations get scoped invalidation. Failed,
+      // uncertain, broad and directory changes keep the global fallback.
+      if(!out.isError&&SEMANTIC_INVALIDATING_MUTATIONS.has(name)){
+        const meta=out.structuredContent;
+        if(meta?.dryRun===true)semanticTargets=[];
+        else if(name==='edit_files'&&Array.isArray(meta?.files)){
+          const paths=meta.files.map((f:unknown)=>(f as {path?:unknown})?.path);
+          if(paths.length&&paths.every((f:unknown)=>typeof f==='string'))semanticTargets=paths as string[];
+        }else if(['write_file','edit_block','edit_code_ranges','replace_symbol'].includes(name)){
+          const raw=name==='edit_block'?args.file_path:args.path;
+          if(typeof raw==='string'){
+            const resolved=await validatePath(raw).catch(()=>undefined);
+            if(resolved)semanticTargets=[resolved];
+          }
+        }
+      }
     }finally{
       // Invalidate after a failed/uncertain write too. A partial mutation
       // might have changed a file even if no successful reply was returned.
       if(kind==='filesystem_mutation'){projectIndex.invalidate();codeGraph.invalidate();}
-      if(SEMANTIC_INVALIDATING_MUTATIONS.has(name))invalidateSemanticProject();
+      if(SEMANTIC_INVALIDATING_MUTATIONS.has(name)){
+        if(semanticTargets)for(const target of semanticTargets)invalidateSemanticProject(target);
+        else invalidateSemanticProject();
+      }
     }
     if(out.isError && !out.structuredContent?.error){out={...out,structuredContent:{...out.structuredContent,error:{code:'TOOL_FAILED',retryable:false,callId:parent.id}}};}
 

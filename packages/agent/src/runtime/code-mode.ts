@@ -15,7 +15,7 @@ import type { ToolDefinition } from '../core/tool-definitions.js';
 import { AgentError, failure } from './errors.js';
 import { getCallContext, withCallContext } from '../context.js';
 import {
-  beginDurableExecution,durablePrepareStep,durableSettleStep,finishDurableExecution,
+  beginDurableExecution,durablePrepareStep,durableSettleStep,finishDurableExecution,canBatchReadCheckpoint,
   durableNamedStepGet,durableNamedStepSave,
   executeWithSafeRetry,beforeToolCall,afterToolCall,searchSnippets,getSnippet,saveSnippet,
   autoSaveSuccessfulWorkflow,selectSavedWorkflow,specialistAllows,specialistRoles,harnessVNextStatus,
@@ -24,7 +24,7 @@ import {
 import {semanticSearch} from './semantic-project-search.js';
 import {
   openProjectSession,getProjectSession,updateProjectSession,listProjectSessions,observeProjectSessionBatch,
-  putResultHandle,maybePutResultHandle,readResultHandle,dropResultHandle,
+  putResultHandle,maybePutResultHandle,readResultHandle,dropResultHandle,WorkflowResultMemo,
   saveResourceAlias,getResourceAlias,listResourceAliases,forgetResourceAlias,
   createFiber,getFiber,updateFiber,listFibers,roundTripAcceleratorStatus,
 } from './roundtrip-accelerator.js';
@@ -273,25 +273,30 @@ function scriptDiagnostic(message:string){
     return {kind:'GUEST_SYNTAX',suggestion:'Correct the JavaScript syntax and quoting before submitting another workflow. Verify any earlier mutations before retrying.'};
   return {kind:'GUEST_OTHER',suggestion:'Inspect the returned guest error and completed tool steps, then correct the script. Use tools.describe and tools.help("errors"); do not replay completed or uncertain mutations.'};
 }
+const descriptionCache=new WeakMap<ToolDefinition,Record<string,unknown>>();
+const searchMetadataCache=new WeakMap<ToolDefinition,{name:string;desc:string}>();
 function describe(def:ToolDefinition):Record<string,unknown>{
+  const cached=descriptionCache.get(def);if(cached)return cached;
   const signature='declare const tools: { call(name: '+JSON.stringify(def.name)+
     ', args: '+schemaAsTs(def.inputSchema)+'): Promise<ToolResult> };';
-  return {name:def.name,description:def.description.slice(0,5000),
+  const value={name:def.name,description:def.description.slice(0,5000),
     inputSchema:def.inputSchema,types:signature.slice(0,6000),parallelSafe:parallelEligibility(def,def.name)};
+  descriptionCache.set(def,value);return value;
 }
 function search(catalog:ToolDefinition[],query:string):unknown {
   const terms=query.toLowerCase().trim().split(/[^a-z0-9_]+/).filter(x=>x.length>1).slice(0,12);
   if(!terms.length)return [];
   const hits=catalog.map(def=>{
-    const name=def.name.toLowerCase();
-    const desc=def.description.toLowerCase().slice(0,1300);
+    let metadata=searchMetadataCache.get(def);
+    if(!metadata){metadata={name:def.name.toLowerCase(),desc:def.description.toLowerCase().slice(0,1300)};searchMetadataCache.set(def,metadata);}
+    const {name,desc}=metadata;
     const score=terms.reduce((sum,term)=>sum+
       (name===term?12:name.includes(term)?6:0)+(desc.includes(term)?1:0),0);
     return {def,score};
   }).filter(x=>x.score>0).sort((a,b)=>b.score-a.score||a.def.name.localeCompare(b.def.name));
   return hits.slice(0,12).map(x=>({name:x.def.name,description:x.def.description.slice(0,180),parallelSafe:parallelEligibility(x.def,x.def.name).eligible}));
 }
-async function toolReply(result:ToolResult,label:string):Promise<{value:Record<string,unknown>;truncated:boolean;handle?:{id:string;label:string;bytes:number;originalBytes:number;partial:boolean;local:boolean;storageQuotaBytes:number}}>{
+async function toolReply(result:ToolResult,label:string,memo?:WorkflowResultMemo):Promise<{value:Record<string,unknown>;truncated:boolean;handle?:{id:string;label:string;bytes:number;originalBytes:number;partial:boolean;local:boolean;storageQuotaBytes:number}}>{
   const content=Array.isArray(result.content)?result.content:[];
   const textContent=content.filter(c=>c.type==='text').map(c=>c.text).join('\n');
   const mediaOmitted=content.some(c=>c.type!=='text');
@@ -307,7 +312,7 @@ async function toolReply(result:ToolResult,label:string):Promise<{value:Record<s
     :['read_file','read_multiple_files'].includes(label)&&textContent.length<=budget.textBudget;
   const fullMetadataFits=limited(result.structuredContent,32_001).length<=32_000;
   const handle=compactRead&&fullMetadataFits?null:
-    await maybePutResultHandle(fullValue,label,budget.handleThreshold).catch(()=>null);
+    await maybePutResultHandle(fullValue,label,budget.handleThreshold,memo).catch(()=>null);
   const projected=projectAdaptiveToolResult(label,result,textContent,!!handle);
   let value:Record<string,unknown>={
     text:projected.text.slice(0,MAX_TOOL_TEXT),
@@ -380,10 +385,13 @@ export async function executeCodeMode(
   const verificationResults=new Map<string,Awaited<ReturnType<typeof getVerificationEvidence>>>();
   const rollbackSnapshotIds=new Set<string>();
   const sourceLedger=new SourceObservationLedger();
+  const checkedRecoveryProjects=new Set<string>();
+  let bufferedRecoveryReads=0;
   let recoveryHint:Awaited<ReturnType<typeof latestRecoveryCapsule>>=null;
   let recoveryDelivered=false;
   const continuationHandles=new Map<string,{id:string;label:string;bytes:number;originalBytes:number;partial:boolean;local:boolean;storageQuotaBytes:number}>();
   const consumedContinuationHandles=new Set<string>();
+  const resultMemo=new WorkflowResultMemo();
   let truncatedWithoutHandle=0;
   const semanticContinuations=new Map<string,Record<string,unknown>>();
   const catalogView=catalog.filter(t=>CODE_MODE_ALLOWED_TOOLS.has(t.name));
@@ -540,12 +548,15 @@ export async function executeCodeMode(
       const escalation=classifyHeavyCodeModeTask(name,lifecycle.args,workflowId);
       if(projectKey){
         projectKeys.add(projectKey);
-        if(!recoveryHint)recoveryHint=await latestRecoveryCapsule(projectKey,execution.id).catch(()=>null);
+        if(!recoveryHint&&!checkedRecoveryProjects.has(projectKey)){
+          checkedRecoveryProjects.add(projectKey);
+          recoveryHint=await latestRecoveryCapsule(projectKey,execution.id).catch(()=>null);
+        }
         if(!verificationResults.has(projectKey))
           verificationResults.set(projectKey,await getVerificationEvidence(projectKey));
         await schedulerLease.setProject(projectKey,controller.signal);
         await ensurePreflight(projectKey,escalation?'heavy':readOnly?'read':'mutation',name);
-        await checkpointRecovery('running').catch(()=>undefined);
+        if(!canBatchReadCheckpoint(name,readOnly))await checkpointRecovery('running').catch(()=>undefined);
       }
       if(!readOnly){
         await sourceLedger.guardMutation(name,lifecycle.args);
@@ -614,7 +625,7 @@ export async function executeCodeMode(
       },response,Date.now()-stepStart,attempts,trace);
       const meta=(response.structuredContent??{}) as Record<string,unknown>;
       if(!response.isError){
-        if(readOnly)await sourceLedger.recordRead(name,lifecycle.args);
+        if(readOnly)await sourceLedger.recordRead(name,lifecycle.args,response);
         else await sourceLedger.refreshMutation(name,lifecycle.args);
         const rollbackId=meta.rollbackSnapshotId;
         if(typeof rollbackId==='string')rollbackSnapshotIds.add(rollbackId);
@@ -627,9 +638,10 @@ export async function executeCodeMode(
       const code=typeof error?.code==='string'?error.code:nestedFailed?'PARALLEL_CALL_FAILED':'TOOL_FAILED';
       const jobId=typeof meta.jobId==='string'?meta.jobId:undefined;
       const status=response.isError||nestedFailed?'error':pending?'pending':'ok';
-      const {value,truncated,handle}=await toolReply(response,name);
+      const {value,truncated,handle}=await toolReply(response,name,resultMemo);
       if(handle){
         continuationHandles.set(handle.id,handle);
+        consumedContinuationHandles.delete(handle.id);
         value.continuation={
           required:true,stayInCodeMode:true,directFallbackRecommended:false,
           resultHandle:handle,
@@ -659,7 +671,10 @@ export async function executeCodeMode(
         if(typeof id==='string'&&!pendingJobs.includes(id))pendingJobs.push(id);
       if(activeProjectSessionId&&projectObservations.length<64)
         projectObservations.push({tool:name,args:lifecycle.args,meta});
-      await checkpointRecovery(pending?'pending':'running').catch(()=>undefined);
+      if(!canBatchReadCheckpoint(name,readOnly)||pending||response.isError||nestedFailed||++bufferedRecoveryReads>=8){
+        bufferedRecoveryReads=0;
+        await checkpointRecovery(pending?'pending':'running').catch(()=>undefined);
+      }
       return reply;
     }catch(error){
       const rawCode=typeof (error as {code?:unknown})?.code==='string'?String((error as {code?:unknown}).code):undefined;
@@ -770,8 +785,10 @@ export async function executeCodeMode(
       // executed them. Keep the aggregate extra payload below 24k characters.
       const results:Array<Record<string,unknown>|null>=safeCalls.map(()=>null);
       const resultBudget=Math.floor(24_000/safeCalls.length);
+      const sourceReads:Promise<void>[]=[];
       const capture=(index:number,result:ToolResult)=>{
         const tool=String(safeCalls[index].tool);
+        if(!result.isError)sourceReads.push(sourceLedger.recordRead(tool,safeCalls[index].args as Args,result).catch(()=>undefined));
         const inspectedJobId=tool==='get_job'&&typeof result.structuredContent?.jobId==='string'
           ?result.structuredContent.jobId:undefined;
         if(inspectedJobId&&result.structuredContent?.pending===true&&!pendingJobs.includes(inspectedJobId))
@@ -815,8 +832,7 @@ export async function executeCodeMode(
           parallelism:parallelFeedback(),
           ...(commandCalls?{parallelRouting:'run_parallel',commandCalls}:{})}};
       }
-      if(reply.ok)for(const call of safeCalls)if(call.tool!=='run_command')
-        await sourceLedger.recordRead(String(call.tool),call.args as Record<string,unknown>).catch(()=>undefined);
+      await Promise.all(sourceReads);
       await trace.event('parallel_safe',{detail:{calls:safeCalls.length,maxConcurrency,
         workloadClasses:adaptive.classes,pressure:adaptive.pressure,commandCalls,ok:reply.ok}});
       return parallelReply;
@@ -977,6 +993,7 @@ export async function executeCodeMode(
         }
         if(request.name==='result_drop'){
           if(typeof a.id!=='string')return {ok:false,error:{code:'INVALID_ARGUMENT',message:'Result handle drop requires id.'}};
+          resultMemo.forget(a.id);continuationHandles.delete(a.id);consumedContinuationHandles.delete(a.id);
           return {ok:true,value:await dropResultHandle(a.id)};
         }
         if(request.name==='terminal'){

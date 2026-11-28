@@ -3,10 +3,11 @@
  * globally capped at 64 MiB by semanticCacheStore with oldest-first eviction.
  */
 import fs from 'node:fs/promises';
+import path from 'node:path';
 import {createHash} from 'node:crypto';
-import {rootPath,listProjectFiles,projectPath,sensitive,slash} from './workspace.js';
+import {rootPath,listProjectFiles,projectPath,sensitive,inside,slash} from './workspace.js';
 import {sourceCandidate} from './languages.js';
-import {readBounded,decodeCode} from './file-safety.js';
+import {readBounded,decodeCode,sha256} from './file-safety.js';
 import {checkCancelled} from '../context.js';
 import {AgentError} from './errors.js';
 import {semanticCacheStore} from './bounded-local-store.js';
@@ -40,6 +41,7 @@ interface Chunk {
   terms:string[];
   symbols:string[];
 }
+interface FileDigest{sha256:string;canonical:string;signature:string}
 interface SemanticRecord {
   version:1;
   root:string;
@@ -49,10 +51,14 @@ interface SemanticRecord {
   sourceBytes:number;
   truncated:boolean;
   chunks:Chunk[];
+  fileDigests?:Record<string,FileDigest>;
+  refreshStats?:{sourceReads:number;reindexedFiles:number;reusedByHash:number;reusedByMetadata:number};
 }
 const HOT_TTL=30_000;
 const HOT_RECORD_LIMIT=4*1024*1024;
 let invalidatedAfter=0;
+const scopedChanges=new Map<string,number>();
+const MAX_SCOPED_CHANGES=128;
 // One bounded warm record; never duplicate its source text in the ranker.
 let hot:{record:SemanticRecord;ranker:InvertedRanker|null;loadedAt:number;bytes:number}|undefined;
 let hotHits=0;
@@ -129,11 +135,25 @@ async function fitRecord(record:SemanticRecord):Promise<SemanticRecord>{
     throw new AgentError('SEMANTIC_INDEX_TOO_LARGE','Semantic index could not fit the bounded local cache; narrow the project root.');
   return record;
 }
-async function build(rawRoot:string):Promise<SemanticRecord>{
+function statSignature(st:import('node:fs').Stats){
+  return [st.dev,st.ino,st.size,st.mtimeMs,st.ctimeMs].join(':');
+}
+function scopeKey(p:string){const abs=path.resolve(p);return process.platform==='win32'?abs.toLowerCase():abs;}
+function scopedDirty(record:SemanticRecord){
+  return [...scopedChanges].filter(([file,at])=>at>=record.builtAt&&inside(scopeKey(record.root),file)).map(([file])=>file);
+}
+function invalidated(record:SemanticRecord){return record.builtAt<=invalidatedAfter||scopedDirty(record).length>0;}
+async function build(rawRoot:string,previous?:SemanticRecord,metadataReuse=false):Promise<SemanticRecord>{
   const startedAt=Date.now();
   const root=await rootPath(rawRoot);
   const listing=await listProjectFiles(root,MAX_FILES,{fresh:true});
   const chunks:Chunk[]=[];
+  const fileDigests:Record<string,FileDigest>=Object.create(null);
+  const prior=previous&&!previous.truncated&&previous.fileDigests?previous:undefined;
+  const priorChunks=new Map<string,Chunk[]>();
+  if(prior)for(const c of prior.chunks){const list=priorChunks.get(c.path);if(list)list.push(c);else priorChunks.set(c.path,[c]);}
+  const dirty=new Set(prior?scopedDirty(prior):[]);
+  const refreshStats={sourceReads:0,reindexedFiles:0,reusedByHash:0,reusedByMetadata:0};
   let sourceBytes=0,files=0,truncated=listing.truncated;
   for(const relative of listing.files){
     checkCancelled();
@@ -142,43 +162,63 @@ async function build(rawRoot:string):Promise<SemanticRecord>{
     let file:string;
     let stat:import('node:fs').Stats;
     try{file=await projectPath(root,relative);stat=await fs.stat(file);}catch{checkCancelled();truncated=true;continue;}
-    if(!stat.isFile()||stat.size===0||stat.size>MAX_FILE_BYTES)continue;
-    let data:Buffer;
-    try{data=await readBounded(file,MAX_FILE_BYTES);}catch{continue;}
-    sourceBytes+=data.length;files++;
-    const text=decodeCode(data);
-    const lines=text.split(/\r?\n/);
-    const step=Math.max(1,CHUNK_LINES-OVERLAP_LINES);
-    for(let start=0;start<lines.length;start+=step){
-      if(chunks.length>=MAX_CHUNKS){truncated=true;break;}
-      const end=Math.min(lines.length,start+CHUNK_LINES);
-      const body=lines.slice(start,end).join('\n');
-      const chunkTerms=tokens(body);
-      const syms=symbols(body);
-      if(!chunkTerms.length&&!syms.length)continue;
-      chunks.push({
-        path:slash(relative),lineStart:start+1,lineEnd:end,
-        preview:normalizePreview(body),terms:chunkTerms,symbols:syms,
-      });
-      if(end===lines.length)break;
+    if(sensitive(file)||!stat.isFile()||stat.size===0||stat.size>MAX_FILE_BYTES)continue;
+    const name=slash(relative),signature=statSignature(stat);
+    const old=prior&&Object.hasOwn(prior.fileDigests!,name)?prior.fileDigests![name]:undefined;
+    let data:Buffer|undefined,digest:string,rows:Chunk[];
+    const canSkip=metadataReuse&&old&&old.signature===signature&&old.canonical===scopeKey(file)&&!dirty.has(scopeKey(file))&&!dirty.has(scopeKey(path.resolve(root,relative)));
+    if(canSkip){
+      // Discovery-only: known scoped edits plus unchanged file identity.
+      // Explicit/uncertain refresh still checks every raw SHA-256.
+      digest=old.sha256;rows=priorChunks.get(name)??[];
+      refreshStats.reusedByMetadata++;
+    }else{
+      try{data=await readBounded(file,MAX_FILE_BYTES);refreshStats.sourceReads++;}catch{checkCancelled();truncated=true;continue;}
+      digest=sha256(data);
+      if(old?.sha256===digest){
+        rows=priorChunks.get(name)??[];refreshStats.reusedByHash++;
+      }else{
+        let text:string;
+        try{text=decodeCode(data);}catch{truncated=true;continue;}
+        rows=[];
+        const lines=text.split(/\r?\n/),step=Math.max(1,CHUNK_LINES-OVERLAP_LINES);
+        for(let start=0;start<lines.length;start+=step){
+          if(rows.length>=MAX_CHUNKS){truncated=true;break;}
+          const end=Math.min(lines.length,start+CHUNK_LINES);
+          const body=lines.slice(start,end).join('\n'),chunkTerms=tokens(body),syms=symbols(body);
+          if(chunkTerms.length||syms.length)rows.push({path:name,lineStart:start+1,lineEnd:end,preview:normalizePreview(body),terms:chunkTerms,symbols:syms});
+          if(end===lines.length)break;
+        }
+        refreshStats.reindexedFiles++;
+      }
     }
+    const length=data?.length??stat.size;
+    if(sourceBytes+length>MAX_SOURCE_BYTES){truncated=true;break;}
+    const room=MAX_CHUNKS-chunks.length;
+    if(rows.length>room){chunks.push(...rows.slice(0,room));truncated=true;break;}
+    chunks.push(...rows);sourceBytes+=length;files++;
+    // A changing stat during a read must not be eligible for metadata reuse.
+    const verifiedSignature=data?await fs.stat(file).then(st=>statSignature(st)===signature?signature:'').catch(()=>''):signature;
+    fileDigests[name]={sha256:digest,canonical:scopeKey(file),signature:verifiedSignature};
   }
-  const now=Date.now();
-  return fitRecord({version:VERSION,root,builtAt:startedAt,accessedAt:now,files,sourceBytes,truncated,chunks});
+  return fitRecord({version:VERSION,root,builtAt:startedAt,accessedAt:Date.now(),files,sourceBytes,truncated,chunks,fileDigests,refreshStats});
 }
 async function load(rawRoot:string,refresh=false):Promise<{record:SemanticRecord;rebuilt:boolean;ranker:InvertedRanker|null;ramHit:boolean}>{
   const root=await rootPath(rawRoot),id=keyFor(root),now=Date.now();
-  if(hot&&(now-hot.loadedAt>HOT_TTL||hot.record.builtAt<=invalidatedAfter))hot=undefined;
-  if(!refresh&&hot&&hot.record.root===root&&now-hot.record.builtAt<=FRESH_MS){
-    hotHits++;return {record:hot.record,rebuilt:false,ranker:hot.ranker,ramHit:true};
+  if(hot&&now-hot.loadedAt>HOT_TTL)hot=undefined;
+  const warm=hot?.record.root===root?hot:undefined;
+  if(!refresh&&warm&&!invalidated(warm.record)&&now-warm.record.builtAt<=FRESH_MS){
+    hotHits++;return {record:warm.record,rebuilt:false,ranker:warm.ranker,ramHit:true};
   }
-  if(refresh&&hot?.record.root===root)hot=undefined;
-  let record=refresh?null:await semanticCacheStore.get<SemanticRecord>('project',id);
-  if(record)diskLoads++;
-  const valid=record?.version===VERSION&&record.root===root&&Array.isArray(record.chunks)&&record.builtAt>invalidatedAfter&&now-record.builtAt<=FRESH_MS;
+  let record=warm?.record??await semanticCacheStore.get<SemanticRecord>('project',id);
+  if(record&&!warm)diskLoads++;
+  const compatible=record?.version===VERSION&&record.root===root&&Array.isArray(record.chunks);
+  const valid=compatible&&!refresh&&!invalidated(record!)&&now-record!.builtAt<=FRESH_MS;
   let rebuilt=false;
   if(!valid){
-    record=await build(root);
+    const prior=compatible?record!:undefined;
+    const scopedOnly=!!prior&&!refresh&&prior.builtAt>invalidatedAfter&&now-prior.builtAt<=FRESH_MS&&scopedDirty(prior).length>0;
+    record=await build(root,prior,scopedOnly);
     await semanticCacheStore.put('project',id,record);
     rebuilt=true;
   }
@@ -186,7 +226,7 @@ async function load(rawRoot:string,refresh=false):Promise<{record:SemanticRecord
   value.accessedAt=Date.now();
   let ranker:InvertedRanker|null=null;
   const bytes=Buffer.byteLength(JSON.stringify(value),'utf8');
-  if(bytes<=HOT_RECORD_LIMIT&&value.builtAt>invalidatedAfter){
+  if(bytes<=HOT_RECORD_LIMIT&&!invalidated(value)){
     ranker=makeRanker(value.chunks,tokens);
     hot={record:value,ranker,loadedAt:Date.now(),bytes};
   }
@@ -238,18 +278,22 @@ export async function semanticProjectSearch(args:{
     index:{
       rebuilt,ramHit,ranking:ranker?'inverted-idf':'bounded-scan',builtAt:record.builtAt,files:record.files,chunks:record.chunks.length,
       sourceBytes:record.sourceBytes,truncated:record.truncated,persistent:true,
-      cacheLimitBytes:64*1024*1024,
+      cacheLimitBytes:64*1024*1024,...(rebuilt&&record.refreshStats?{refreshStats:record.refreshStats}:{}),
     },
     note:'Local hybrid search uses code symbols, path terms and rarity-weighted lexical ranking when the index fits its RAM budget. Cached previews are not fresh source; use exact source reads before editing. It is not an embedding service or compiler-grade proof.',
   };
 }
-export function invalidateSemanticProject(_file?:string){
-  // All persisted roots remain invalid until rebuilt, rather than clearing a
-  // global boolean after the first root refresh. This also handles unknown
-  // previously cached roots without an unbounded registry.
-  invalidatedAfter=Math.max(invalidatedAfter,Date.now());
-  hot=undefined;
+export function invalidateSemanticProject(file?:string){
+  const basename=file?path.basename(file).toLowerCase():'';
+  // Directory/ignore/config uncertainty is global. Scoped invalidation is
+  // reserved for successful native single-file writes with canonical paths.
+  if(!file||!path.isAbsolute(file)||['.gitignore','.ignore','.rgignore','.gitmodules'].includes(basename)||/(?:^|[\\/])\.git(?:[\\/]|$)/i.test(file)||scopedChanges.size>=MAX_SCOPED_CHANGES){
+    invalidatedAfter=Math.max(invalidatedAfter,Date.now());scopedChanges.clear();return;
+  }
+  scopedChanges.set(scopeKey(file),Date.now());
 }
+export function clearSemanticHotIndex(){hot=undefined;}
+export function semanticHotBytes(){return (hot?.bytes??0)*2+(hot?.ranker?.estimatedBytes??0);}
 export async function registerSemanticRoot(rawRoot:string){
   return rootPath(rawRoot);
 }
@@ -267,6 +311,7 @@ export async function semanticSearchStatus(){
       bytes:r.bytes,truncated:r.value.truncated,
     })),
     freshnessMs:FRESH_MS,maxFilesPerBuild:MAX_FILES,maxChunksPerBuild:MAX_CHUNKS,
+    incremental:{scopedChanges:scopedChanges.size,maxScopedChanges:MAX_SCOPED_CHANGES,fullRefreshChecksHashes:true},
     hotIndex:{maxRecords:1,recordLimitBytes:HOT_RECORD_LIMIT,rankerLimitEstimatedBytes:3*1024*1024,ttlMs:HOT_TTL,hits:hotHits,diskLoads,retainedRecordBytes:hot?.bytes??0,rankerEstimatedBytes:hot?.ranker?.estimatedBytes??0},
   };
 }

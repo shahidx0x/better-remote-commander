@@ -22,6 +22,8 @@ import { checkCancelled, getCallContext, withCallContext } from '../context.js';
 import {DEFAULT_READ_CHARS} from '../runtime/read-budget.js';
 import {ContextReceiptSchema,sourcePageReceipt} from '../runtime/context-reuse.js';
 import {recoverEditAnchor} from '../runtime/edit-recovery.js';
+import {sourcePageCacheGet,sourcePageCachePut,sourcePageCacheStatus} from '../runtime/source-page-cache.js';
+import {sensitive} from '../runtime/workspace.js';
 
 const SnapshotSchema = z.object({ path:z.string().min(1), ifNoneMatch:ContextReceiptSchema, offset:z.number().int().min(0).default(0), length:z.number().int().min(1).max(2000).default(200), charOffset:z.number().int().min(0).optional(), charLength:z.number().int().min(1).max(100000).default(DEFAULT_READ_CHARS), maxChars:z.number().int().min(1000).max(100000).optional().describe('Text budget for source line reads, default 12000. Larger reads require an explicit budget; follow next for contiguous source.') });
 const ContextSchema = z.object({ path:z.string().min(1), pattern:z.string().min(1), literalSearch:z.boolean().default(true), filePattern:z.string().optional(), maxResults:z.number().int().min(1).max(50).default(10), contextLines:z.number().int().min(0).max(30).default(5) });
@@ -104,7 +106,13 @@ async function readCodeFile(raw:unknown):Promise<ToolResult> {
   const file=await validatePath(a.path),bytes=await readBounded(file,8*1024*1024),digest=sha256(bytes);
   const receipt=sourcePageReceipt(file,digest,[a.offset,a.length,a.charOffset,a.charLength,a.maxChars]);
   if(receipt===a.ifNoneMatch)return result({path:file,sha256:digest,sizeBytes:bytes.length,receipt,notModified:true,note:'Same source page. Reuse the previously received page and its pagination; omit ifNoneMatch for full source.'});
-  return result({...snapshotFromBytes(file,bytes,digest,a.offset,a.length,a.charOffset,a.charLength,a.maxChars),receipt});
+  // Fresh access validation and raw-byte hashing ALWAYS precede reuse.
+  const cacheable=!sensitive(file);
+  const cached=cacheable?sourcePageCacheGet(receipt):undefined;
+  if(cached)return result(cached);
+  const page={...snapshotFromBytes(file,bytes,digest,a.offset,a.length,a.charOffset,a.charLength,a.maxChars),receipt};
+  if(cacheable)sourcePageCachePut(receipt,page);
+  return result(page);
  }
  catch(e){
   const code=errorCode(e);
@@ -276,7 +284,7 @@ export const CODING_TOOL_HANDLERS:Record<string,(args:Record<string,unknown>)=>P
     // A call's durable metadata is queried separately from the large live
     // diagnostics. This never replays an execution or returns old tool output.
     if(a.lookupCallId)return result({...await lookupCallOutcome(a.lookupCallId)});
-    return result({callOutcomes:callOutcomeStatus(),operations:operationStatus(),latency:activity.metrics(),executionKernel:executionKernelStatus(),loopGuard:repeatFailureGuard.status(),workerPlanCheckpoints:workerPlanCheckpointStatus(),commandEnvironment:commandEnvironmentStatus(),sourceObservations:sourceObservationStatus(),resultPresentation:resultPresentationStatus(),responseWire:resultFrameTelemetry(),resourceLanes:{cpu:commandCpuAdmission.status(),searchIo:searchIoAdmission.status(),pluginStartup:pluginStartupAdmission.status()},commandCpuBudget:commandCpuAdmission.status(),
+    return result({callOutcomes:callOutcomeStatus(),operations:operationStatus(),latency:activity.metrics(),executionKernel:executionKernelStatus(),loopGuard:repeatFailureGuard.status(),workerPlanCheckpoints:workerPlanCheckpointStatus(),commandEnvironment:commandEnvironmentStatus(),sourceObservations:sourceObservationStatus(),sourcePageCache:sourcePageCacheStatus(),resultPresentation:resultPresentationStatus(),responseWire:resultFrameTelemetry(),resourceLanes:{cpu:commandCpuAdmission.status(),searchIo:searchIoAdmission.status(),pluginStartup:pluginStartupAdmission.status()},commandCpuBudget:commandCpuAdmission.status(),
     managedActivity:{terminalSessions:terminalManager.listActiveSessions().length,
       ripgrepProcesses:searchManager.getActiveSessionCount(),
       searchDedup:searchManager.dedupStatus(),

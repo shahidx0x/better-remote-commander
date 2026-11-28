@@ -185,10 +185,33 @@ export async function putResultHandle(value:unknown,label='result'){
   const text=json(sanitize(value,0,MAX_RESULT_BYTES));
   return storeSerializedResult(text,label,Buffer.byteLength(text,'utf8'));
 }
-export async function maybePutResultHandle(value:unknown,label:string,threshold=56_000){
+type StoredHandle=Awaited<ReturnType<typeof storeSerializedResult>>;
+/** Deduplicate automatic overflow snapshots within ONE workflow. Opaque IDs
+ * remain random. Explicit stores and different workflows retain independence. */
+export class WorkflowResultMemo{
+ private rows=new Map<string,StoredHandle>();
+ hits=0;
+ async store(text:string,label:string,size:number):Promise<StoredHandle>{
+  // A partial record cannot prove exact equality of the whole stored text.
+  if(size>MAX_RESULT_BYTES)return storeSerializedResult(text,label,size);
+  const key=digest(label+'\0'+text),previous=this.rows.get(key);
+  if(previous){
+   const existing=await harnessStateStore.get<ResultHandleRecord>('result',previous.id);
+   if(existing&&!existing.partial&&existing.text===text&&existing.label===label.slice(0,120)){
+    this.rows.delete(key);this.rows.set(key,previous);this.hits++;return previous;
+   }
+   this.rows.delete(key);
+  }
+  const handle=await storeSerializedResult(text,label,size);
+  this.rows.set(key,handle);if(this.rows.size>64)this.rows.delete(this.rows.keys().next().value!);
+  return handle;
+ }
+ forget(id:string){for(const [key,row]of this.rows)if(row.id===id)this.rows.delete(key);}
+}
+export async function maybePutResultHandle(value:unknown,label:string,threshold=56_000,memo?:WorkflowResultMemo){
   // Serialize/redact once; never repeat this expensive pass for retained results.
   const text=json(sanitize(value,0,MAX_RESULT_BYTES)),size=Buffer.byteLength(text,'utf8');
-  return size>threshold?storeSerializedResult(text,label,size):null;
+  return size>threshold?(memo?memo.store(text,label,size):storeSerializedResult(text,label,size)):null;
 }
 function boundedInt(value:number|undefined,fallback:number,min:number,max:number){
   return Math.max(min,Math.min(max,typeof value==='number'&&Number.isFinite(value)?Math.trunc(value):fallback));

@@ -30,7 +30,10 @@ const MUTATING_TOOLS=new Set([
   'write_pdf','workspace_batch','replace_symbol','edit_code_ranges','worker_patch','worker_integrate',
   'git_stage','git_commit','git_push','call_plugin_tool',
 ]);
-const FRESH_SOURCE_READS=new Set(['read_file','read_code_file','read_multiple_files','read_code_ranges']);
+const FRESH_SOURCE_READS=new Set(['read_file','read_code_file','read_multiple_files','read_code_ranges','read_symbol']);
+const READ_CHECKPOINT_BATCH=8;
+const bufferedReads=new WeakMap<DurableExecution,number>();
+export function canBatchReadCheckpoint(tool:string,readOnly:boolean){return readOnly&&FRESH_SOURCE_READS.has(tool)&&process.env.BRC_READ_CHECKPOINT_BATCH!=='0';}
 
 export type HarnessReply={ok:boolean;value?:unknown;error?:{code:string;message:string}};
 export type DurableStepState='started'|'settled'|'error'|'uncertain';
@@ -161,7 +164,7 @@ export class WorkflowTrace {
     this.record.events.push(event);
     if(this.record.events.length>MAX_TRACE_EVENTS)this.record.events.splice(0,this.record.events.length-MAX_TRACE_EVENTS);
     this.record.touchedAt=Date.now();
-    if(++this.sincePersist>=3||type==='error'||type==='retry'||type==='checkpoint'){
+    if(++this.sincePersist>=16||type==='error'||type==='tool_error'||type==='retry'||type==='checkpoint'){
       this.sincePersist=0;await this.persist();
     }
   }
@@ -271,8 +274,14 @@ export async function durablePrepareStep(
     index,fingerprint,tool,readOnly,state:'started',startedAt:Date.now(),attempts:0,replayable:readOnly,
   };
   execution.touchedAt=Date.now();
-  await harnessStateStore.put('execution',execution.id,execution);
-  await trace.event('checkpoint',{tool,detail:{index,state:'started',readOnly}});
+  const batch=canBatchReadCheckpoint(tool,readOnly);
+  if(!batch){
+    // Flush preceding read steps together with the non-read start marker.
+    // This remains a durable boundary before any possible side effect.
+    await harnessStateStore.put('execution',execution.id,execution);
+    bufferedReads.delete(execution);
+  }
+  await trace.event(batch?'read_checkpoint':'checkpoint',{tool,detail:{index,state:'started',readOnly}});
   return {index};
 }
 export async function durableSettleStep(
@@ -283,18 +292,29 @@ export async function durableSettleStep(
   if(!step)return;
   step.finishedAt=Date.now();step.attempts=attempts;
   step.state=stateOverride??(reply.ok?'settled':'error');
-  const encoded=stable(reply);
-  if(encoded.length<=MAX_REPLAY_REPLY||!step.readOnly){
-    step.reply=encoded.length<=MAX_REPLAY_REPLY?reply:reply.ok
-      ?{ok:true,value:{durableSummary:'Mutation settled; full large result omitted from durable replay.'}}
-      :{ok:false,error:reply.error};
-    step.replayable=!!step.reply;
-  }else{
+  const batch=canBatchReadCheckpoint(step.tool,step.readOnly)&&step.state==='settled'&&reply.ok;
+  if(batch){
+    // These source reads already MUST execute afresh on resume. Persist
+    // fingerprints and outcomes, not duplicate source reply bodies.
     step.reply=undefined;step.replayable=false;
+  }else{
+    const encoded=stable(reply);
+    if(encoded.length<=MAX_REPLAY_REPLY||!step.readOnly){
+      step.reply=encoded.length<=MAX_REPLAY_REPLY?reply:reply.ok
+        ?{ok:true,value:{durableSummary:'Mutation settled; full large result omitted from durable replay.'}}
+        :{ok:false,error:reply.error};
+      step.replayable=!!step.reply;
+    }else{
+      step.reply=undefined;step.replayable=false;
+    }
   }
   execution.touchedAt=Date.now();
-  await harnessStateStore.put('execution',execution.id,execution);
-  await trace.event('checkpoint',{tool:step.tool,detail:{index,state:step.state,attempts,replayable:step.replayable}});
+  const count=(bufferedReads.get(execution)??0)+1;
+  if(!batch||count>=READ_CHECKPOINT_BATCH){
+    await harnessStateStore.put('execution',execution.id,execution);
+    bufferedReads.delete(execution);
+  }else bufferedReads.set(execution,count);
+  await trace.event(batch?'read_checkpoint':'checkpoint',{tool:step.tool,detail:{index,state:step.state,attempts,replayable:step.replayable}});
 }
 export async function finishDurableExecution(
   execution:DurableExecution,status:DurableExecution['status'],result:unknown,trace:WorkflowTrace,

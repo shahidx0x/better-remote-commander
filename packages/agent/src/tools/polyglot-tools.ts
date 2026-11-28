@@ -26,7 +26,10 @@ function packResult(data:Record<string,unknown>,previous?:string):ToolResult {
 async function contextPack(raw: unknown): Promise<ToolResult> {
     const a=PackSchema.parse(raw),root=await rootPath(a.path);
     if(a.estimate&&a.mode!=='graded')throw new AgentError('INVALID_ARGUMENT','estimate is available with mode=graded.');
-    if(a.mode==='graded'&&!Object.prototype.hasOwnProperty.call(raw,'maxChars'))a.maxChars=10000;
+    if(a.mode==='graded'){
+      if(!Object.prototype.hasOwnProperty.call(raw,'maxChars'))a.maxChars=a.focus?7000:10000;
+      if(a.focus&&!Object.prototype.hasOwnProperty.call(raw,'seedLimit'))a.seedLimit=1;
+    }
     // context_pack only consumes scoped instruction text, package/framework
     // names, and graph metadata. The full project_context additionally
     // discovers editor preferences and verification toolchains, which cost

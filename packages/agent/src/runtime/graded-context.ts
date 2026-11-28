@@ -65,6 +65,15 @@ export async function gradedContext(a:Input):Promise<Record<string,unknown>>{
    if(neighbors.length<64)neighbors.push(row);
   }
  }
+ // A bounded second reverse-import hop finds integration tests that import
+ // a wrapper/service rather than the focus source directly. No extra graph
+ // build or test execution; all results remain heuristic candidates.
+ const directImporters=new Set(neighbors.filter(n=>n.relation==='importer').map(n=>n.file));
+ for(const e of g.edges){
+  if(tests.size>=64)break;
+  if(directImporters.has(e.to)&&isTest(e.from)&&!sensitive(e.from)&&!tests.has(e.from))
+   tests.set(e.from,{file:e.from,reason:'two-hop importer candidate (via '+e.to+')'});
+ }
  const stems=new Set(seedRows.map(r=>stem(r.node.file)).filter(s=>s.length>=3));
  for(const node of g.nodes.values()){
   if(!sensitive(node.file)&&isTest(node.file)&&(seeds.has(node.file)||stems.has(stem(node.file)))&&!tests.has(node.file))
