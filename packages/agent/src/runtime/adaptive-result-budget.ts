@@ -8,18 +8,32 @@ const ERROR=/\b(?:error|failed|failure|exception|fatal|panic|traceback|ts\d{3,5}
 const BUILD=/^(?:run_command|run_project_checks|verify_project|get_job|wait_jobs)$/;
 const SEARCH=/(?:search|symbol|reference|code_graph|lsp|semantic)/;
 const READ=/^(?:read_file|read_code_file|read_multiple_files|read_code_ranges)$/;
-function relevant(text:string,budget:number,isError:boolean){
+function relevant(text:string,budget:number,isError:boolean,hasHandle=false){
  if(text.length<=budget)return text;
- const lines=text.split(/\r?\n/),chosen:string[]=[];
- const seen=new Set<number>();
- let selectedChars=0;
- const add=(i:number)=>{if(i>=0&&i<lines.length&&!seen.has(i)){seen.add(i);chosen.push(lines[i]);selectedChars+=lines[i].length+1;}};
- for(let i=0;i<Math.min(16,lines.length);i++)add(i);
- if(isError||ERROR.test(text))for(let i=0;i<lines.length&&selectedChars<budget*0.75;i++)
-   if(ERROR.test(lines[i])){add(i-1);add(i);add(i+1);}
- for(let i=Math.max(0,lines.length-16);i<lines.length;i++)add(i);
- let out=chosen.join('\n');if(out.length>budget)out=out.slice(0,budget);
- return out+'\n[... full result retained in local resultHandle ...]';
+ // Preserve a bounded head/tail and prioritize diagnostics between them.
+ // Long first lines cannot consume the entire error budget.
+ const notice=hasHandle?'[... full result retained in local resultHandle ...]':'[... output omitted; request a narrower result ...]';
+ const gap='\n[... omitted ...]\n';
+ const available=Math.max(64,budget-notice.length-gap.length*2-4);
+ const diagnostic=isError||ERROR.test(text);
+ const headSize=Math.floor(available*(diagnostic?.22:.5));
+ const tailSize=Math.floor(available*(diagnostic?.22:.5));
+ const head=text.slice(0,headSize),tail=text.slice(-tailSize);
+ if(!diagnostic)return head+gap+tail+'\n'+notice;
+ const midBudget=available-headSize-tailSize;
+ const middle=text.slice(headSize,text.length-tailSize);
+ const lines=middle.split(/\r?\n/),parts:string[]=[];
+ const seen=new Set<number>();let used=0;
+ const add=(i:number,limit:number)=>{
+   if(i<0||i>=lines.length||seen.has(i)||used>=midBudget)return;
+   const line=lines[i].slice(0,Math.min(limit,midBudget-used));
+   if(!line)return;seen.add(i);parts.push(line);used+=line.length+1;
+ };
+ for(let i=0;i<lines.length&&used<midBudget;i++)if(ERROR.test(lines[i])){
+   // Capture the error itself first, then bounded adjacent context.
+   add(i,Math.max(256,Math.floor(midBudget/3)));add(i-1,400);add(i+1,400);
+ }
+ return head+gap+(parts.length?parts.join('\n')+gap:'')+tail+'\n'+notice;
 }
 export function compactStructured(meta:Record<string,unknown>|undefined,tool='',sourceBudget=DEFAULT_READ_CHARS){
  if(!meta)return undefined;
@@ -79,11 +93,11 @@ export function projectAdaptiveToolResult(tool:string,result:ToolResult,text:str
    ?text.slice(0,b.textBudget)+(hasHandle
      ?'\n[OUTPUT TRUNCATED: contiguous prefix only. Retrieve the full local resultHandle or follow source pagination before deriving edits.]'
      :'\n[OUTPUT TRUNCATED: contiguous prefix only. Follow source pagination or request a narrower range before deriving edits.]')
-   :relevant(text,b.textBudget,b.isError);
+   :relevant(text,b.textBudget,b.isError,hasHandle);
  // A complete small result must retain its documented structured fields.
  if(!hasHandle)return {text:selected,structuredContent:result.structuredContent,budget:b};
  return {text:selected,structuredContent:compactStructured(result.structuredContent,tool),budget:b};
 }
 export function adaptiveFinalText(text:string,budget=18_000){
- return relevant(text,budget,false);
+ return relevant(text,budget,false,true);
 }

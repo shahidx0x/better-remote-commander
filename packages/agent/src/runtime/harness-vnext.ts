@@ -439,8 +439,7 @@ export async function saveSnippet(input:{
       stable(old.tags)===stable(record.tags)&&stable(old.tools)===stable(record.tools)){
     return {id,name:old.name,description:old.description,tags:old.tags,automatic:true};
   }
-  await harnessStateStore.put('snippet',id,record);
-  await harnessStateStore.trimCategory('snippet',MAX_SNIPPETS);
+  await harnessStateStore.put('snippet',id,record,{keep:MAX_SNIPPETS});
   return {id,name:record.name,description:record.description,tags:record.tags,automatic:record.automatic};
   });
 }

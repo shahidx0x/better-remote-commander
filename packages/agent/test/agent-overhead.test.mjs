@@ -51,7 +51,7 @@ test('ordinary identical checkpoints skip writes, while uncertain markers and te
  const after=harnessStateStore.telemetry();
  assert.equal(after.recordWrites-before.recordWrites,1);
  assert.equal(recoveryCheckpointPerformance().skippedIdentical-skipped,7);
- assert.equal(after.recordReads-before.recordReads,7,'no extra payload parsing for retention');
+ assert.equal(after.recordReads-before.recordReads,0,'validated warm fingerprints skip existing body reads as well as retention parsing');
  const uncertain={...row,uncertainMutation:{index:1,tool:'edit_block'}};
  await checkpointRecoveryCapsule(uncertain);
  await checkpointRecoveryCapsule(uncertain);

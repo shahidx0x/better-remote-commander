@@ -9,6 +9,8 @@ import { AgentError } from './errors.js';
 import { checkCancelled } from '../context.js';
 import {sharedProjectManifest} from './project-manifest.js';
 import {taskTerms,taskMatch} from './context-reuse.js';
+import {invalidateSemanticProject} from './semantic-project-search.js';
+import {readOnlyCoalescer} from './read-only-coalescer.js';
 type Import = ParsedCode['imports'][number];
 export interface GraphNode {
     file: string;
@@ -95,8 +97,10 @@ export class CodeGraph {
             const target = g;
             try {
                 g.watcher = watch(root, { recursive: true, persistent: false }, (_event, name) => { if (name && slash(String(name)).split('/').some(p => IGNORED_DIRS.includes(p)))
-                    return; target.dirty = true; target.version++; sharedProjectManifest.invalidate(root); });
-                g.watcher.on('error', () => { g!.watcher?.close(); g!.watcher = undefined; g!.dirty = true; });
+                    return; target.dirty = true; target.version++; sharedProjectManifest.invalidate(root);
+                    // Reuse the existing project watcher; no new OS handles.
+                    invalidateSemanticProject(name?path.resolve(root,String(name)):undefined);readOnlyCoalescer.invalidate(); });
+                g.watcher.on('error', () => { g!.watcher?.close(); g!.watcher = undefined; g!.dirty = true;invalidateSemanticProject();readOnlyCoalescer.invalidate(); });
             }
             catch { /* Enumerate on each query when watching is unavailable. */ }
         }

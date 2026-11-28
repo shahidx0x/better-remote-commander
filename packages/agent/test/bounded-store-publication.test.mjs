@@ -13,7 +13,7 @@ test('transient Windows publication conflicts retry the same snapshot without re
  await store.put('row','one',{version:1});
  const rename=fs.rename;let calls=0;
  const stub=mock.method(fs,'rename',async(...args)=>{
-  if(++calls<3)throw Object.assign(new Error('test sharing conflict'),{code:'EPERM'});
+  if(String(args[1]).endsWith('row--one.json')&&++calls<3)throw Object.assign(new Error('test sharing conflict'),{code:'EPERM'});
   return rename(...args);
  });
  try{await store.put('row','one',{version:2});assert.equal(calls,3);assert.deepEqual(await store.get('row','one'),{version:2});}
@@ -24,7 +24,8 @@ test('transient Windows publication conflicts retry the same snapshot without re
 test('permanent publication failure stays bounded and preserves the last complete record',async()=>{
  const store=new BoundedLocalStore('failure-fixture',1024*1024,1024);
  await store.put('row','one',{version:1});let calls=0;
- const stub=mock.method(fs,'rename',async()=>{calls++;throw Object.assign(new Error('permanent conflict'),{code:'EACCES'});});
+ const rename=fs.rename;
+ const stub=mock.method(fs,'rename',async(...args)=>{if(!String(args[1]).endsWith('row--one.json'))return rename(...args);calls++;throw Object.assign(new Error('permanent conflict'),{code:'EACCES'});});
  try{await assert.rejects(store.put('row','one',{version:2}),{code:'EACCES'});assert.equal(calls,5);}
  finally{stub.mock.restore();}
  assert.deepEqual(await store.get('row','one'),{version:1});

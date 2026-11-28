@@ -2,6 +2,15 @@
 type Phase='durableLookup'|'durableFinish'|'recoveryCheckpoint'|'preflightRead'|'preflightFull'|'nativeToolExecution'|'resultProjection'|'workerFirstMessage'|'rangeSourceRead';
 type Metric={count:number;thrown:number;totalMs:number;maxMs:number};
 const metrics=new Map<Phase,Metric>();
+type ToolMetric={count:number;errors:number;pending:number;totalMs:number;maxMs:number;textChars:number};
+const toolMetrics=new Map<string,ToolMetric>();
+export function recordToolPerformance(name:string,ms:number,result:{content?:unknown[]},phase:string){
+ const key=toolMetrics.has(name)||toolMetrics.size<95?name:'other';
+ const row=toolMetrics.get(key)??{count:0,errors:0,pending:0,totalMs:0,maxMs:0,textChars:0};
+ row.count++;row.errors+=Number(phase==='ERROR');row.pending+=Number(phase==='PENDING');row.totalMs+=ms;row.maxMs=Math.max(row.maxMs,ms);
+ for(const block of result.content??[])if(block&&typeof block==='object'&&'text' in block&&typeof block.text==='string')row.textChars+=block.text.length;
+ toolMetrics.set(key,row);
+}
 let rangeReuses=0;
 export function recordDuration(phase:Phase,ms:number,thrown=false){
  const row=metrics.get(phase)??{count:0,thrown:0,totalMs:0,maxMs:0};
@@ -18,6 +27,7 @@ export function recordRangeReuse(){rangeReuses++;}
 export function agentPerformanceStatus(){
  const round=(n:number)=>Math.round(n*100)/100;
  return {scope:'process-local',rangeReuses,
+  topTools:[...toolMetrics].map(([tool,m])=>({tool,count:m.count,errors:m.errors,pending:m.pending,totalMs:round(m.totalMs),meanMs:round(m.totalMs/m.count),maxMs:round(m.maxMs),textChars:m.textChars})).sort((a,b)=>b.totalMs-a.totalMs).slice(0,12),
   phases:[...metrics].map(([phase,m])=>({phase,count:m.count,thrown:m.thrown,totalMs:round(m.totalMs),meanMs:round(m.totalMs/m.count),maxMs:round(m.maxMs)})).sort((a,b)=>b.totalMs-a.totalMs),
-  note:'Aggregate elapsed times; concurrent phases can overlap. workerFirstMessage includes guest startup and work before its first message. thrown counts exceptions, not all tool-level errors.'};
+  note:'Aggregate elapsed times; concurrent phases can overlap. workerFirstMessage includes guest startup and work before its first message. thrown counts exceptions, not all tool-level errors. Tool timings are inclusive of nested calls; textChars is not an API token count.'};
 }

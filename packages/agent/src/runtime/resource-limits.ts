@@ -12,6 +12,9 @@ import {semanticTsManager} from './semantic-ts-host.js';
 import {sharedProjectManifest} from './project-manifest.js';
 import {clearSourcePageCache,sourcePageCacheStatus} from './source-page-cache.js';
 import {clearSemanticHotIndex,semanticHotBytes} from './semantic-project-search.js';
+import {clearRecoveryMetadataCache,recoveryCheckpointPerformance} from './recovery-capsule.js';
+import {harnessStateStore,semanticCacheStore} from './bounded-local-store.js';
+const clearAccounting=()=>{harnessStateStore.clearAccounting();semanticCacheStore.clearAccounting();};
 import {sweepOperationalRetention,operationalRetentionStatus} from './operational-retention.js';
 export const CONTEXT_CACHE_BUDGET = 128 * 1024 * 1024;
 let timer: NodeJS.Timeout | undefined, idleTimer: NodeJS.Timeout | undefined;
@@ -41,7 +44,7 @@ export function markToolFinished(): void {
             + pruneCodeCache(now, false, IDLE_RELEASE_MS);
         releaseIdleParserWorkers();
         sharedProjectManifest.pruneIdle(now);
-        clearSourcePageCache();clearSemanticHotIndex();
+        clearSourcePageCache();clearSemanticHotIndex();clearRecoveryMetadataCache();clearAccounting();
         semanticTsManager.releaseIdle(now);
         pruneHarnessSessions(now);
         workerCoordinator.prune(now);
@@ -51,7 +54,7 @@ export function markToolFinished(): void {
 export function cacheStatus() {
     const graphs = codeGraph.status(), files = projectIndex.status(), parser = codeCacheStatus();
     const workers = workerCoordinator.stats();
-    const estimated = workers.estimatedRetainedBytes + parser.bytes + graphs.reduce((n, g) => n + g.metadataBytes * 2 + g.nodes * 512, 0) + files.reduce((n, f) => n + f.memoryBytes, 0) + sharedProjectManifest.status().retainedBytes + sourcePageCacheStatus().estimatedBytes + semanticHotBytes();
+    const estimated = workers.estimatedRetainedBytes + parser.bytes + graphs.reduce((n, g) => n + g.metadataBytes * 2 + g.nodes * 512, 0) + files.reduce((n, f) => n + f.memoryBytes, 0) + sharedProjectManifest.status().retainedBytes + sourcePageCacheStatus().estimatedBytes + semanticHotBytes() + recoveryCheckpointPerformance().estimatedMetadataBytes + harnessStateStore.telemetry().accounting.estimatedBytes + semanticCacheStore.telemetry().accounting.estimatedBytes;
     const hardware = getResourceProfileStatus();
     return { workerCoordination: workers, estimatedRetainedContextBytes: estimated, retainedContextBudgetBytes: CONTEXT_CACHE_BUDGET,
         diskContextCacheBytes: 0, scratchBudgetBytes: SCRATCH_BUDGET, idleCacheTtlMs: IDLE_RELEASE_MS,
@@ -83,13 +86,13 @@ export function reclaimCaches(now = Date.now(), force = false) {
     }
     if (cacheStatus().estimatedRetainedContextBytes > CONTEXT_CACHE_BUDGET) {
         evictions += codeGraph.pruneIdle(now, true) + projectIndex.pruneIdle(now, true) + pruneCodeCache(now, true) + sharedProjectManifest.pruneIdle(now,true);
-        clearSourcePageCache();clearSemanticHotIndex();
+        clearSourcePageCache();clearSemanticHotIndex();clearRecoveryMetadataCache();clearAccounting();
         releaseIdleParserWorkers();
     }
     // Soft pressure response is not a promise that RSS equals the sum of cache sizes.
     if(inMemoryPressure()&&activeCalls===0){
         pressureEvictions++;
-        clearSourcePageCache();clearSemanticHotIndex();
+        clearSourcePageCache();clearSemanticHotIndex();clearRecoveryMetadataCache();clearAccounting();
         evictions += codeGraph.pruneIdle(now,true)+projectIndex.pruneIdle(now,true)+
             pruneCodeCache(now,true)+sharedProjectManifest.pruneIdle(now,true);
         releaseIdleParserWorkers();
@@ -121,7 +124,7 @@ export async function startResourceMaintenance() {
 export function stopResourceMaintenance() {
     clearInterval(timer);
     clearTimeout(idleTimer);
-    clearSourcePageCache();clearSemanticHotIndex();
+    clearSourcePageCache();clearSemanticHotIndex();clearRecoveryMetadataCache();clearAccounting();
     timer = undefined;
     idleTimer = undefined;
 }

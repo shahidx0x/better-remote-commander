@@ -51,8 +51,7 @@ export async function recordMutationChain(input:{
     ...(targetHashes[i]?{targetHash:targetHashes[i]}:{}),...(before[i]?{before:before[i]}:{}),...(after[i]?{after:after[i]}:{})})),
   ...(rollbackSnapshotId?{rollbackSnapshotId}:{})
  };
- await store.put('chain',record.id,record);
- await store.trimCategory('chain',MAX);
+ await store.put('chain',record.id,record,{keep:MAX});
  return record;
 }
 export async function linkMutationChainVerification(project:string,evidenceId:string){

@@ -55,8 +55,7 @@ async function load(root:string):Promise<EvidenceRecord>{
  return old?.version===VERSION?old:{version:VERSION,id,root:path.resolve(root),revision:0,changedPaths:[],unknownMutation:false};
 }
 async function save(record:EvidenceRecord){
- await harnessStateStore.put('verification',record.id,record);
- await harnessStateStore.trimCategory('verification',MAX_PROJECTS);
+ await harnessStateStore.put('verification',record.id,record,{keep:MAX_PROJECTS});
 }
 export function isTrackedMutation(tool:string,args:Record<string,unknown>){
  if(['write_file','edit_block','edit_files','workspace_batch','edit_code_ranges','replace_symbol','delete_file','move_file','apply_patch'].includes(tool))return true;

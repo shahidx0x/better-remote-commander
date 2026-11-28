@@ -40,6 +40,7 @@ import {linkCallJobs} from '../runtime/call-outcomes.js';
 import {adaptiveTaskConcurrency} from '../runtime/task-parallelism.js';
 import {MAX_LIGHTWEIGHT_PARALLELISM,lightweightConcurrencyLimit} from '../runtime/parallel-capacity.js';
 import {systemPressureStatus} from '../runtime/system-pressure.js';
+import {taskFingerprint} from '../runtime/read-only-coalescer.js';
 
 // ---------------------------------------------------------------------------
 // Limits
@@ -173,8 +174,9 @@ export const SpawnJobArgsSchema = z.object({
   command: z.string().optional().describe('Shortcut for a one-command job. Use either command or steps.'),
   cwd: z.string().optional().describe('Working directory for the command shortcut.'),
   steps: z.array(StepSchema).min(1).max(50).optional().describe('Sequence run in order: each item is {command, cwd?, timeout_ms?} or {tool, args}.'),
-  label: z.string().max(120).optional().describe('Short human name shown in results, e.g. "unit tests".'),
-  group: z.string().max(60).optional().describe('Group name; wait_jobs/cancel_job/list_jobs can target a whole group.'),
+  label: z.string().max(120).optional().describe('Short job label.'),
+  group: z.string().max(60).optional().describe('Job control group.'),
+  reuse_key: z.string().min(8).max(80).optional().describe('Reuse within invocation only.'),
   continue_on_error: z.boolean().optional().default(false).describe('Keep running later steps after a failed step (default: stop).'),
   retain_output: z.boolean().optional().describe('Opt in/out of redacted, quota-limited diagnostic output storage (up to 2 MiB per step). Default follows BRC_JOB_OUTPUT_SPILL=1.'),
   timeout_ms: z.number().int().min(1_000).max(MAX_JOB_TIMEOUT_MS).optional().default(DEFAULT_JOB_TIMEOUT_MS)
@@ -278,6 +280,12 @@ interface Job {
 }
 
 const jobs = new Map<string, Job>();
+const REUSE_TTL=30*60_000,MAX_REUSE_KEYS=128;
+type ReuseEntry={fingerprint:string;jobId:string;at:number;ready:Promise<boolean>};
+const reuseJobs=new Map<string,ReuseEntry>();
+let reusedJobs=0,reuseConflicts=0;
+export function jobReuseStatus(){return {keys:reuseJobs.size,maxKeys:MAX_REUSE_KEYS,reusedJobs,reuseConflicts,ttlMs:REUSE_TTL,scope:'explicit same invocation; RAM only'};}
+function pruneReuseKeys(){const now=Date.now();for(const [key,row]of reuseJobs){const job=jobs.get(row.jobId);if(now-row.at>REUSE_TTL&&(!job||isFinished(job)))reuseJobs.delete(key);}}
 const queue: Job[] = [];
 let runningPooled = 0;
 let runningHeavy = 0;
@@ -876,16 +884,45 @@ export async function handleSpawnJob(args: unknown): Promise<ServerResult> {
     `Tool "${(bad as { tool: string }).tool}" cannot run inside a background job.`,
     'Use job-control tools separately. No job was started.');
   await loadHistory();
+  const origin=getCallContext();
+  let reuseId:string|null=null,fingerprint:string|null=null;
+  if(a.reuse_key){
+    if(!origin)return jobToolError('INVALID_ARGUMENT','reuse_key requires a tool invocation.','Use an explicit invocation or omit reuse_key.');
+    // Nested Code Mode calls share the durable execution ID, but have their
+    // own numeric step suffix. Never match another invocation or auto-replay
+    // an old persisted command. Inputs and all execution options must match.
+    const scope=origin.depth?origin.id.replace(/:\d+$/,''):origin.id;
+    reuseId=taskFingerprint([origin.remote,origin.client,scope,a.reuse_key]);fingerprint=taskFingerprint(a);
+    if(!reuseId||!fingerprint)return jobToolError('INVALID_ARGUMENT','Job reuse fingerprint is too large or invalid.','Narrow the job inputs or omit reuse_key.');
+    pruneReuseKeys();
+    const existing=reuseJobs.get(reuseId);
+    if(existing){
+      if(existing.fingerprint!==fingerprint){reuseConflicts++;return jobToolError('JOB_REUSE_CONFLICT','This reuse_key already identifies different job inputs.','Inspect the original job or choose a new key for intentionally different work. No job started.');}
+      if(!await existing.ready)return jobToolError('JOB_REUSE_UNCERTAIN','Original job submission did not settle.','Inspect list_jobs; do not blindly restart work.');
+      const job=jobs.get(existing.jobId);
+      if(!job)return jobToolError('JOB_REUSE_UNCERTAIN','The matching job is no longer in memory.','Inspect its prior job ID/history before intentionally starting new work.');
+      if(origin.remote)await linkCallJobs(origin.id,[job.id]);
+      reusedJobs++;
+      return {content:[{type:'text',text:'Existing job '+job.id+' ('+job.status+'); no duplicate started. Inspect get_job.'}],structuredContent:{jobId:job.id,group:job.group??null,status:job.status,pending:!isFinished(job),reused:true,next:{tool:'get_job',args:{id:job.id}}}};
+    }
+    if(reuseJobs.size>=MAX_REUSE_KEYS)return jobToolError('JOB_REUSE_LIMIT','The bounded job-reuse registry is full.','Inspect active jobs before creating additional work. No job started.');
+  }
   if (queue.length >= MAX_QUEUED_JOBS)
     return jobToolError('JOB_QUEUE_FULL',
       `${MAX_QUEUED_JOBS} jobs are already queued; no job was started.`,
       'Wait for existing jobs to finish, then inspect list_jobs before scheduling another.',
       {tool:'list_jobs',args:{limit:50}});
   const job = createJob(steps, { label: a.label, group: a.group, continueOnError: a.continue_on_error, timeoutMs: a.timeout_ms, retainOutput:a.retain_output });
-  await persist(job);
-  const origin=getCallContext();
-  if(origin?.remote)await linkCallJobs(origin.id,[job.id]);
-  enqueue(job);
+  let settleReuse:((ok:boolean)=>void)|undefined;
+  if(reuseId&&fingerprint){
+    const ready=new Promise<boolean>(resolve=>{settleReuse=resolve;});
+    reuseJobs.set(reuseId,{fingerprint,jobId:job.id,at:Date.now(),ready});
+  }
+  try{
+    await persist(job);
+    if(origin?.remote)await linkCallJobs(origin.id,[job.id]);
+    enqueue(job);settleReuse?.(true);
+  }catch(error){settleReuse?.(false);throw error;}
   const pos = job.status === 'queued' ? ` (queued: ${MAX_CONCURRENT_JOBS} jobs run at once)` : '';
   const message=`Started job ${job.id}${job.label ? ` "${job.label}"` : ''}${job.group ? ` in group ${job.group}` : ''} with ${steps.length} step(s)${pos}.\nUse wait_jobs to collect the result.`;
   return {content:[{type:'text',text:message}],structuredContent:{jobId:job.id,group:job.group??null,pending:true,status:job.status,next:{tool:'get_job',args:{id:job.id}}}};

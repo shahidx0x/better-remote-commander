@@ -94,8 +94,7 @@ export async function openProjectSession(input:{name?:string;root?:string;state?
     version:VERSION,id,key,name,root,state,createdAt:now,updatedAt:now,lastUsedAt:now,
     recentTools:[],recentPaths:[],jobIds:[],terminalSessionIds:[],
   };
-  await harnessStateStore.put('session',id,record);
-  await harnessStateStore.trimCategory('session',MAX_PROJECT_SESSIONS);
+  await harnessStateStore.put('session',id,record,{keep:MAX_PROJECT_SESSIONS});
   return record;
 }
 export async function getProjectSession(idOrName:string){
@@ -292,8 +291,7 @@ export async function saveResourceAlias(input:{
     version:VERSION,id,kind:input.kind,name,reference:sanitize(input.reference) as Record<string,unknown>,
     metadata:sanitize(input.metadata??{}) as Record<string,unknown>,createdAt:old?.createdAt??now,updatedAt:now,
   };
-  await harnessStateStore.put('alias',id,record);
-  await harnessStateStore.trimCategory('alias',MAX_ALIASES);
+  await harnessStateStore.put('alias',id,record,{keep:MAX_ALIASES});
   return record;
 }
 export async function getResourceAlias(kind:ResourceKind,name:string){

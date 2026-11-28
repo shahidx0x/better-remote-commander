@@ -7,6 +7,8 @@ import { getRipgrepPath } from '../core/utils/ripgrep-resolver.js';
 import { AgentError } from './errors.js';
 import { getCallContext, checkCancelled } from '../context.js';
 import {sharedProjectManifest} from './project-manifest.js';
+import {invalidateSemanticProject} from './semantic-project-search.js';
+import {readOnlyCoalescer} from './read-only-coalescer.js';
 import {observeManagedChild,stopManagedChild} from './process-termination.js';
 import {spawnManaged} from './managed-spawn.js';
 interface Entry { root: string; accessedAt: number; memoryBytes: number; files: string[]; dirty: boolean; version: number; builtAt: number; truncated: boolean; watcher?: FSWatcher; watching: boolean; building?: Promise<void> }
@@ -48,6 +50,7 @@ export class ProjectIndex {
         e.watcher = watch(root, { recursive:true, persistent:false }, (_event,name) => {
           if (name && name.toString().split(/[\\/]/).some(p => EXCLUDED.includes(p))) return;
           entry.dirty = true; entry.version++;this.watcherEvents++;sharedProjectManifest.invalidate(root);
+          invalidateSemanticProject(name?path.resolve(root,String(name)):undefined);readOnlyCoalescer.invalidate();
         });
         e.watching = true;
         e.watcher.on('error', () => { entry.watcher?.close(); entry.watcher=undefined; entry.watching=false; entry.dirty=true; entry.version++;this.watcherFailures++;sharedProjectManifest.invalidate(root); });

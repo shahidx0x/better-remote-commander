@@ -3,7 +3,12 @@
  * Handles reading, writing, and editing Excel files (.xlsx, .xls, .xlsm)
  */
 
-import ExcelJS from 'exceljs';
+import type ExcelJS from 'exceljs';
+// Node caches the module after the first actual spreadsheet request.
+async function createWorkbook():Promise<ExcelJS.Workbook>{
+    const {default:Excel}=await import('exceljs');
+    return new Excel.Workbook();
+}
 import fs from 'fs/promises';
 import {
     FileHandler,
@@ -40,7 +45,7 @@ export class ExcelFileHandler implements FileHandler {
     async read(path: string, options?: ReadOptions): Promise<FileResult> {
         await this.checkFileSize(path);
 
-        const workbook = new ExcelJS.Workbook();
+        const workbook = await createWorkbook();
         await workbook.xlsx.readFile(path);
 
         const metadata = await this.extractMetadata(workbook, path);
@@ -101,7 +106,7 @@ ${JSON.stringify(data)}`;
         // Handle append mode by finding last row and writing after it
         if (mode === 'append') {
             try {
-                const workbook = new ExcelJS.Workbook();
+                const workbook = await createWorkbook();
                 await workbook.xlsx.readFile(path);
 
                 if (Array.isArray(parsedContent)) {
@@ -138,7 +143,7 @@ ${JSON.stringify(data)}`;
         }
 
         // Rewrite mode (or append to non-existent file): create new workbook
-        const workbook = new ExcelJS.Workbook();
+        const workbook = await createWorkbook();
 
         if (Array.isArray(parsedContent)) {
             // Single sheet from 2D array
@@ -177,7 +182,7 @@ ${JSON.stringify(data)}`;
         // Parse range: "Sheet1!A1:C10" or "Sheet1"
         const [sheetName, cellRange] = this.parseRange(range);
 
-        const workbook = new ExcelJS.Workbook();
+        const workbook = await createWorkbook();
         await workbook.xlsx.readFile(path);
 
         // Get or create sheet
@@ -241,7 +246,7 @@ ${JSON.stringify(data)}`;
         const stats = await fs.stat(path);
 
         try {
-            const workbook = new ExcelJS.Workbook();
+            const workbook = await createWorkbook();
             await workbook.xlsx.readFile(path);
             const metadata = await this.extractMetadata(workbook, path);
 

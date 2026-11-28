@@ -1,7 +1,12 @@
 /** Agent-owned bounded local JSON stores with oldest-first eviction.
  * Never touches project files, credentials, relay state, or arbitrary paths.
+ * Incremental accounting is valid only inside a cooperating-writer lease.
+ * Generation/identity changes and periodic checks reconcile disk.
+ * Uncertain or incomplete accounting never authorizes publication.
  */
 import fs from 'node:fs/promises';
+import type {Stats} from 'node:fs';
+import lockfile from 'proper-lockfile';
 import path from 'node:path';
 import {randomBytes} from 'node:crypto';
 import {homeDir} from '../transport/pairing.js';
@@ -10,13 +15,26 @@ import {AgentError} from './errors.js';
 const OWNER='brc-bounded-store-v1\n';
 const NAME=/^[a-z][a-z0-9-]{0,31}$/;
 const ID=/^[a-zA-Z0-9._-]{1,128}$/;
+const OWNED_RECORD=/^[a-z][a-z0-9-]{0,31}--[a-zA-Z0-9._-]{1,128}\.json$/;
 const MAX_SCAN=4096;
+const ACCOUNT_ENTRIES=1024,ACCOUNT_BYTES=768*1024,RECONCILE_MS=30_000,MAX_DIRTY=64;
+const GENERATION='.brc-generation';
+const directoryStamp=(st:Stats)=>[st.dev,st.ino,st.birthtimeMs,st.mtimeMs,st.ctimeMs].join(':');
 
 interface Entry {
   file:string;
   name:string;
   bytes:number;
   mtimeMs:number;
+  signature:string;
+}
+interface Accounting {root:string;generation:string;stamp:string;at:number;rows:Map<string,Entry>;bytes:number;estimatedBytes:number}
+interface WriteLease {guard:()=>Promise<void>;mark:()=>Promise<string>;root:string;}
+export interface LocalRecordMetadata {
+  id:string;
+  bytes:number;
+  mtimeMs:number;
+  signature:string;
 }
 export interface StoreStatus {
   name:string;
@@ -28,7 +46,20 @@ export interface StoreStatus {
   removedRecords:number;
   removedBytes:number;
   scanLimitHit:boolean;
+  scanIncomplete:boolean;
 }
+const signature=(st:Stats)=>[st.dev,st.ino,st.size,st.mtimeMs,st.ctimeMs,st.birthtimeMs].join(':');
+function entry(file:string,name:string,st:Stats):Entry{
+  return {file,name,bytes:st.size,mtimeMs:st.mtimeMs,signature:signature(st)};
+}
+function metadata(id:string,row:Entry):LocalRecordMetadata{
+  return {id,bytes:row.bytes,mtimeMs:row.mtimeMs,signature:row.signature};
+}
+function retentionLimit(keep:number){
+  if(!Number.isInteger(keep)||keep<1||keep>500)throw new AgentError('INVALID_ARGUMENT','Invalid local store retention limit.');
+}
+const newest=(a:Entry,b:Entry)=>b.mtimeMs-a.mtimeMs||a.name.localeCompare(b.name);
+const oldest=(a:Entry,b:Entry)=>a.mtimeMs-b.mtimeMs||a.name.localeCompare(b.name);
 
 export class BoundedLocalStore {
   private lane:Promise<void>=Promise.resolve();
@@ -36,13 +67,25 @@ export class BoundedLocalStore {
   private removedRecords=0;
   private removedBytes=0;
   private scanLimitHit=false;
+  private scanIncomplete=false;
   private scans=0;
   private metadataChecks=0;
   private recordReads=0;
   private recordWrites=0;
   private quotaSorts=0;
   private filteredNames=0;
-  telemetry(){return {scans:this.scans,metadataChecks:this.metadataChecks,recordReads:this.recordReads,recordWrites:this.recordWrites,quotaSorts:this.quotaSorts,filteredNames:this.filteredNames};}
+  private combinedRetentions=0;
+  private rejectedIncompleteScans=0;
+  private metadataLookups=0;
+  private accounting?:Accounting;
+  private dirtyNames=new Set<string>();
+  private accountingHits=0;
+  private reconciliations=0;
+  private dirtyRefreshes=0;
+  private leaseConflicts=0;
+  private timestampSkips=0;
+  private markerWrites=0;
+  telemetry(){return {accounting:{enabled:process.env.BRC_INCREMENTAL_STORAGE!=='0',hits:this.accountingHits,reconciliations:this.reconciliations,dirtyRefreshes:this.dirtyRefreshes,leaseConflicts:this.leaseConflicts,markerWrites:this.markerWrites,timestampSkips:this.timestampSkips,entries:this.accounting?.rows.size??0,estimatedBytes:this.accounting?.estimatedBytes??0,accountedBytes:this.accounting?.bytes??null,maxEstimatedBytes:ACCOUNT_BYTES,maxEntries:ACCOUNT_ENTRIES,reconcileMs:RECONCILE_MS,cooperatingWritersOnly:true}, scans:this.scans,metadataChecks:this.metadataChecks,recordReads:this.recordReads,recordWrites:this.recordWrites,quotaSorts:this.quotaSorts,filteredNames:this.filteredNames,combinedRetentions:this.combinedRetentions,rejectedIncompleteScans:this.rejectedIncompleteScans,metadataLookups:this.metadataLookups};}
   constructor(
     readonly name:string,
     readonly maxBytes:number,
@@ -77,49 +120,202 @@ export class BoundedLocalStore {
     if(marker!==OWNER)throw new AgentError('UNOWNED_CACHE_ROOT','Refusing to modify an unrecognized local agent store.');
     return root;
   }
-  private async entries(root:string,prefix='',filterId?:(id:string)=>boolean):Promise<Entry[]>{
+  clearAccounting(){
+    this.accounting=undefined;this.dirtyNames.clear();
+  }
+  private async readGeneration(root:string):Promise<string|null>{
+    const file=path.join(root,GENERATION);
+    const st=await fs.lstat(file).catch((e:NodeJS.ErrnoException)=>{if(e.code==='ENOENT')return null;throw e;});
+    if(!st)return '';
+    if(!st.isFile()||st.isSymbolicLink()||st.size>64)
+      throw new AgentError('LOCAL_STORE_CONFLICT','Unsafe storage generation marker.');
+    const token=await fs.readFile(file,'utf8');
+    return /^[a-f0-9]{32}$/.test(token)?token:null;
+  }
+  private async lease<T>(fn:(lease:WriteLease)=>Promise<T>):Promise<T>{
+    const root=await this.ensure(),lockPath=root+'.brc-storage.lock';
+    let compromised=false,release:()=>Promise<void>;
+    try{
+      release=await lockfile.lock(root,{realpath:false,lockfilePath:lockPath,stale:30_000,update:10_000,
+        retries:{retries:6,factor:1.5,minTimeout:10,maxTimeout:80},onCompromised:()=>{compromised=true;}});
+    }catch(error){
+      this.clearAccounting();this.leaseConflicts++;
+      if((error as NodeJS.ErrnoException).code==='ELOCKED')
+        throw new AgentError('LOCAL_STORE_BUSY','Another agent owns this storage transaction. Retry after it completes.',true);
+      throw error;
+    }
+    let identity:Stats|undefined;
+    let generation:string|undefined;
+    const guard=async()=>{
+      const st=await fs.lstat(lockPath).catch(()=>null);
+      if(compromised||!identity||!st?.isDirectory()||st.isSymbolicLink()||
+        st.dev!==identity.dev||st.ino!==identity.ino||st.birthtimeMs!==identity.birthtimeMs){
+        compromised=true;throw new AgentError('LOCAL_STORE_LEASE_LOST','Storage ownership changed. Stop and reconcile before retrying.');
+      }
+    };
+    try{
+      identity=await fs.lstat(lockPath);
+      await guard();
+      const mark=async()=>{
+        if(generation)return generation;
+        await guard();
+        const token=randomBytes(16).toString('hex'),file=path.join(root,GENERATION);
+        const existing=await fs.lstat(file).catch((e:NodeJS.ErrnoException)=>{if(e.code==='ENOENT')return null;throw e;});
+        if(existing&&(!existing.isFile()||existing.isSymbolicLink()||existing.size>64))
+          throw new AgentError('LOCAL_STORE_CONFLICT','Unsafe storage generation marker.');
+        const temp=file+'.'+process.pid+'.'+token+'.tmp';
+        try{
+          await fs.writeFile(temp,token,{flag:'wx',mode:0o600});
+          for(let attempt=0;;attempt++){
+            await guard();
+            try{await fs.rename(temp,file);break;}
+            catch(error){if(attempt>=4||!['EPERM','EACCES','EBUSY'].includes((error as NodeJS.ErrnoException).code??''))throw error;await new Promise(resolve=>setTimeout(resolve,25*(attempt+1)));}
+          }
+          this.markerWrites++;generation=token;return token;
+        }finally{await fs.unlink(temp).catch(()=>{});}
+      };
+      return await fn({root,guard,mark});
+    }catch(error){this.clearAccounting();throw error;}
+    finally{
+      // Never release a different writer's replacement lock.
+      if(!compromised)try{await guard();await release();}catch{this.clearAccounting();}
+    }
+  }
+  private makeAccounting(root:string,generation:string,stamp:string,rows:Entry[]):Accounting|undefined{
+    if(rows.length>ACCOUNT_ENTRIES)return undefined;
+    let bytes=0,estimatedBytes=0;
+    const map=new Map<string,Entry>();
+    for(const row of rows){
+      bytes+=row.bytes;estimatedBytes+=256+2*(row.file.length+row.name.length+row.signature.length);
+      if(estimatedBytes>ACCOUNT_BYTES)return undefined;
+      map.set(row.name,row);
+    }
+    return {root,generation,stamp,at:Date.now(),rows:map,bytes,estimatedBytes};
+  }
+  private observeIdentity(file:string,st:Stats){
+    const a=this.accounting;
+    if(a&&a.root===path.dirname(file)&&a.rows.get(path.basename(file))?.signature!==signature(st))this.clearAccounting();
+  }
+  private accountDelete(name:string){
+    const a=this.accounting,row=a?.rows.get(name);
+    if(a&&row){a.bytes-=row.bytes;a.estimatedBytes-=256+2*(row.file.length+row.name.length+row.signature.length);a.rows.delete(name);}
+  }
+  private accountPut(row:Entry){
+    const a=this.accounting;if(!a)return;
+    this.accountDelete(row.name);
+    a.rows.set(row.name,row);a.bytes+=row.bytes;a.estimatedBytes+=256+2*(row.file.length+row.name.length+row.signature.length);
+    if(a.rows.size>ACCOUNT_ENTRIES||a.estimatedBytes>ACCOUNT_BYTES)this.clearAccounting();
+  }
+  private async accountingSnapshot(root:string){
+    const enabled=process.env.BRC_INCREMENTAL_STORAGE!=='0';
+    const generation=await this.readGeneration(root);
+    const stamp=directoryStamp(await fs.lstat(root)),now=Date.now();
+    if(!enabled)this.clearAccounting();
+    // All supported agent writers publish the generation under the same
+    // short lease. No persistent fs.watch handle (Windows deletion can hang).
+    const active=enabled;
+    const a=this.accounting;
+    if(active&&a&&generation!==null&&a.root===root&&a.generation===generation&&a.stamp===stamp&&
+       now-a.at<RECONCILE_MS&&this.dirtyNames.size<=MAX_DIRTY){
+      const dirty=[...this.dirtyNames];this.dirtyNames.clear();
+      for(const name of dirty){
+        const file=path.join(root,name);
+        this.metadataChecks++;
+        const st=await fs.lstat(file).catch((e:NodeJS.ErrnoException)=>{if(e.code==='ENOENT')return null;throw e;});
+        if(st&&(!st.isFile()||st.isSymbolicLink())){this.clearAccounting();break;}
+        if(st)this.accountPut(entry(file,name,st));else this.accountDelete(name);
+        this.dirtyRefreshes++;
+      }
+      if(this.accounting===a&&directoryStamp(await fs.lstat(root))===stamp){
+        this.accountingHits++;return {entries:[...a.rows.values()],bytes:a.bytes};
+      }
+    }
+    this.accounting=undefined;this.dirtyNames.clear();
+    const {entries,incomplete}=await this.scan(root);this.reconciliations++;
+    this.requireComplete(incomplete);
+    const after=directoryStamp(await fs.lstat(root));
+    if(after!==stamp){
+      // Directory changed while enumerating: no stale aggregate can authorize a write.
+      this.requireComplete(true);
+    }
+    if(active&&generation!==null)this.accounting=this.makeAccounting(root,generation,after,entries);
+    return {entries,bytes:entries.reduce((n,e)=>n+e.bytes,0)};
+  }
+  private async accountCommitted(root:string,generation:string){
+    const a=this.accounting;
+    if(a&&a.root===root){
+      a.generation=generation;a.stamp=directoryStamp(await fs.lstat(root));
+    }else this.accounting=undefined;
+  }
+  private async scan(root:string,prefix='',filterId?:(id:string)=>boolean){
     this.scans++;
-    const out:Entry[]=[];
-    this.scanLimitHit=false;
-    let count=0;
+    const entries:Entry[]=[];
+    let limitHit=false,incomplete=false,count=0;
     for(const dirent of await fs.readdir(root,{withFileTypes:true})){
       if(dirent.name==='.brc-owned')continue;
-      if(++count>MAX_SCAN){this.scanLimitHit=true;break;}
+      if(++count>MAX_SCAN){limitHit=true;incomplete=true;break;}
       if(!dirent.isFile()||dirent.isSymbolicLink()||!dirent.name.endsWith('.json'))continue;
       if(prefix&&(!dirent.name.startsWith(prefix)||(filterId&&!filterId(dirent.name.slice(prefix.length,-5))))){this.filteredNames++;continue;}
       const file=path.join(root,dirent.name);
       try{
         this.metadataChecks++;
         const st=await fs.lstat(file);
-        if(st.isFile()&&!st.isSymbolicLink())out.push({file,name:dirent.name,bytes:st.size,mtimeMs:st.mtimeMs});
-      }catch{}
+        if(st.isFile()&&!st.isSymbolicLink())entries.push(entry(file,dirent.name,st));
+        else incomplete=true; // changed identity during enumeration
+      }catch(e){
+        incomplete=true; // a disappearing record also makes this snapshot uncertain
+      }
     }
-    return out;
+    this.scanLimitHit=limitHit;this.scanIncomplete=incomplete;
+    if(this.accounting?.root===root&&(incomplete||entries.some(e=>this.accounting!.rows.get(e.name)?.signature!==e.signature)))this.clearAccounting();
+    return {entries,incomplete};
   }
-  private async pruneLocked(protect?:string):Promise<{bytes:number;records:number;removed:number;removedBytes:number}>{
-    const root=await this.ensure();
-    const entries=await this.entries(root);
-    if(this.scanLimitHit){
-      const bytes=entries.reduce((n,e)=>n+e.bytes,0);
-      return {bytes,records:entries.length,removed:0,removedBytes:0};
+  private requireComplete(incomplete:boolean){
+    if(!incomplete)return;
+    this.rejectedIncompleteScans++;
+    throw new AgentError('LOCAL_STORE_SCAN_INCOMPLETE','Cannot safely account for local storage. Existing records were not replaced; inspect the owned store and retry.');
+  }
+  private async removeEntry(row:Entry,guard?:()=>Promise<void>,strict=false){
+    // Only our record names, never arbitrary JSON or symbolic links.
+    if(!OWNED_RECORD.test(row.name))return false;
+    try{
+      this.metadataChecks++;
+      const current=await fs.lstat(row.file);
+      if(!current.isFile()||current.isSymbolicLink()||signature(current)!==row.signature){this.accounting=undefined;if(strict)throw new AgentError('LOCAL_STORE_CONFLICT','Quota candidate changed. Reconcile before publishing.');return false;}
+      await guard?.();
+      await fs.unlink(row.file);
+      this.accountDelete(row.name);
+      this.removedRecords++;this.removedBytes+=row.bytes;
+      return true;
+    }catch(error){this.accounting=undefined;if(error instanceof AgentError)throw error;if(strict)throw new AgentError('LOCAL_STORE_CONFLICT','Quota candidate could not be verified. Reconcile before publishing.');return false;}
+  }
+  private async trimRows(rows:Entry[],category:string,keep:number,protect?:string,guard?:()=>Promise<void>){
+    const prefix=category+'--';
+    const selected=rows.filter(e=>e.name.startsWith(prefix)&&ID.test(e.name.slice(prefix.length,-5)));
+    if(selected.length<=keep)return {removed:0,removedBytes:0};
+    selected.sort(newest);
+    // The just-published record is always retained, even on equal timestamps.
+    const keepNames=new Set<string>();
+    if(protect)keepNames.add(protect);
+    for(const row of selected)if(keepNames.size<keep)keepNames.add(row.name);
+    let removed=0,removedBytes=0;
+    for(const row of selected)if(!keepNames.has(row.name)&&await this.removeEntry(row,guard)){
+      removed++;removedBytes+=row.bytes;
     }
+    return {removed,removedBytes};
+  }
+  private async pruneLocked(lease:WriteLease):Promise<{bytes:number;records:number;removed:number;removedBytes:number}>{
+    const {root}=lease;
+    this.clearAccounting();
+    const {entries,incomplete}=await this.scan(root);
     let bytes=entries.reduce((n,e)=>n+e.bytes,0),removed=0,removedBytes=0;
-    // Every publication still checks the full quota; sorting is needed only
-    // when actual eviction is necessary.
-    if(bytes>this.maxBytes){this.quotaSorts++;entries.sort((a,b)=>a.mtimeMs-b.mtimeMs||a.name.localeCompare(b.name));}
-    for(const entry of entries){
+    if(incomplete)return {bytes,records:entries.length,removed,removedBytes};
+    if(bytes>this.maxBytes){await lease.mark();this.quotaSorts++;entries.sort(oldest);}
+    for(const row of entries){
       if(bytes<=this.maxBytes)break;
-      if(protect&&path.resolve(entry.file)===path.resolve(protect))continue;
-      try{
-        const current=await fs.lstat(entry.file);
-        if(!current.isFile()||current.isSymbolicLink()||current.size!==entry.bytes||current.mtimeMs!==entry.mtimeMs)continue;
-        await fs.unlink(entry.file);
-        bytes-=entry.bytes;removed++;removedBytes+=entry.bytes;
-      }catch{}
+      if(await this.removeEntry(row,lease.guard)){bytes-=row.bytes;removed++;removedBytes+=row.bytes;}
     }
     this.lastPruned=Date.now();
-    this.removedRecords+=removed;
-    this.removedBytes+=removedBytes;
     return {bytes,records:Math.max(0,entries.length-removed),removed,removedBytes};
   }
   private serial<T>(fn:()=>Promise<T>):Promise<T>{
@@ -127,22 +323,58 @@ export class BoundedLocalStore {
     this.lane=run.then(()=>{},()=>{});
     return run;
   }
-  async put(category:string,id:string,value:unknown):Promise<{bytes:number;pruned:number}>{
+  async put(category:string,id:string,value:unknown,options?:{keep?:number}):Promise<{bytes:number;pruned:number;metadata:LocalRecordMetadata}>{
     const json=JSON.stringify(value);
     const bytes=Buffer.from(json,'utf8');
     if(bytes.length>this.maxRecordBytes)
       throw new AgentError('LOCAL_STORE_RECORD_TOO_LARGE',
         'Local agent record exceeds '+this.maxRecordBytes+' bytes; reduce the workflow/index payload.');
-    return this.serial(async()=>{
-      const root=await this.ensure();
-      const dest=this.file(category,id);
+    const keep=options?.keep;
+    if(keep!==undefined)retentionLimit(keep);
+    // Validate identifiers before any maintenance.
+    const dest=this.file(category,id),name=path.basename(dest);
+    return this.serial(()=>this.lease(async lease=>{
+      const {root}=lease;
+      let {entries,bytes:accountedBytes}=await this.accountingSnapshot(root);
+      let previous=entries.find(e=>e.name===name);
+      const statTarget=()=>fs.lstat(dest).catch((e:NodeJS.ErrnoException)=>{if(e.code==='ENOENT')return null;throw e;});
+      let old=await statTarget();
+      const conflict=()=>old?(!old.isFile()||old.isSymbolicLink()||!previous||signature(old)!==previous.signature):!!previous;
+      if(conflict()){
+        // No change has been made. Reconcile once if a reader or external
+        // metadata observation invalidated the cached target identity.
+        this.clearAccounting();
+        ({entries,bytes:accountedBytes}=await this.accountingSnapshot(root));
+        previous=entries.find(e=>e.name===name);old=await statTarget();
+        if(conflict())throw new AgentError('LOCAL_STORE_CONFLICT','Local store record changed during accounting; retry publication.');
+      }
+      let projected=accountedBytes-(previous?.bytes??0)+bytes.length;
+      const retained=entries.filter(e=>e.name!==name);
       const temp=dest+'.'+process.pid+'.'+randomBytes(5).toString('hex')+'.tmp';
+      let pruned=0,staged:Stats|undefined;
+      const generation=await lease.mark();
       try{
         await fs.writeFile(temp,bytes,{flag:'wx',mode:0o600});
-        // Windows scanners/readers can briefly hold the existing record.
-        // Retry only publication of this already-written agent-owned snapshot;
-        // never replay a tool, remove the destination or bypass quota checks.
+        staged=await fs.lstat(temp);
+        // Reserve byte quota before replacement. Preserve the previous target
+        // if a scan is incomplete, quota is blocked or publication fails.
+        if(projected>this.maxBytes){
+          this.quotaSorts++;
+          retained.sort(oldest);
+          for(let i=0;i<retained.length&&projected>this.maxBytes;){
+            const row=retained[i];
+            if(await this.removeEntry(row,lease.guard,true)){projected-=row.bytes;retained.splice(i,1);pruned++;}
+            else i++;
+          }
+        }
+        if(projected>this.maxBytes)throw new AgentError('LOCAL_STORE_QUOTA','Local agent storage is full and older records could not be safely evicted.');
+        // Recheck the target before the atomic publication. Retry only the
+        // same already-written snapshot on transient Windows conflicts.
         for(let attempt=0;;attempt++){
+          const current=await fs.lstat(dest).catch((e:NodeJS.ErrnoException)=>{if(e.code==='ENOENT')return null;throw e;});
+          if(current&&(!current.isFile()||current.isSymbolicLink()||!previous||signature(current)!==previous.signature)||!current&&previous)
+            throw new AgentError('LOCAL_STORE_CONFLICT','Local store record changed before publication; retry after inspecting it.');
+          await lease.guard();
           try{await fs.rename(temp,dest);break;}
           catch(error){
             if(attempt>=4||!['EPERM','EACCES','EBUSY'].includes((error as NodeJS.ErrnoException).code??''))throw error;
@@ -151,89 +383,159 @@ export class BoundedLocalStore {
         }
       }finally{await fs.unlink(temp).catch(()=>{});}
       this.recordWrites++;
-      const pruned=await this.pruneLocked(dest);
-      const current=await fs.stat(dest).catch(()=>null);
-      if(!current){
-        throw new AgentError('LOCAL_STORE_QUOTA','Record could not be retained inside the local storage quota.');
+      const current=await fs.lstat(dest);
+      // Verify the published identity before trusting its metadata in a cache.
+      // Rename can change ctime, so compare the stable file identity and size.
+      if(!staged||!current.isFile()||current.isSymbolicLink()||current.size!==bytes.length||current.dev!==staged.dev||current.ino!==staged.ino||current.mtimeMs!==staged.mtimeMs)
+        throw new AgentError('LOCAL_STORE_CONFLICT','Published local record changed unexpectedly; inspect before retrying.');
+      const published=entry(dest,name,current);
+      this.accountPut(published);
+      retained.push(published);
+      // Same reconciled metadata, no second directory scan or ownership read.
+      if(keep!==undefined){
+        this.combinedRetentions++;
+        pruned+=(await this.trimRows(retained,category,keep,name,lease.guard)).removed;
       }
-      if(pruned.bytes>this.maxBytes){
-        await fs.unlink(dest).catch(()=>{});
-        await this.pruneLocked();
-        throw new AgentError('LOCAL_STORE_QUOTA','Local agent storage is full and older records could not be safely evicted.');
-      }
-      return {bytes:current.size,pruned:pruned.removed};
-    });
+      this.lastPruned=Date.now();
+      await this.accountCommitted(root,generation);
+      return {bytes:current.size,pruned,metadata:metadata(id,published)};
+    }));
   }
   async get<T=unknown>(category:string,id:string):Promise<T|null>{
     const file=this.file(category,id);
+    // Timestamp updates share the mutation lane so a read cannot create a
+    // spurious publication conflict while a replacement is being prepared.
+    return this.serial(async()=>{
+      try{
+        const st=await fs.lstat(file);
+        this.observeIdentity(file,st);
+        if(!st.isFile()||st.isSymbolicLink()||st.size>this.maxRecordBytes)return null;
+        this.recordReads++;
+        const raw=await fs.readFile(file,'utf8');
+        const value=JSON.parse(raw) as T;
+        // Bounded-rate access timestamps retain approximate LRU semantics.
+        if(category!=='recovery'){
+          if(Date.now()-st.mtimeMs>=30_000){
+            // Byte totals do not change; keep eviction ordering conservative.
+            await fs.utimes(file,new Date(),new Date()).catch(()=>{});
+            if(this.accounting){this.dirtyNames.add(path.basename(file));if(this.dirtyNames.size>MAX_DIRTY)this.clearAccounting();}
+          }else this.timestampSkips++;
+        }
+        return value;
+      }catch{return null;}
+    });
+  }
+  /** Direct no-touch identity check. Cache callers must validate on each hit. */
+  async getMetadata(category:string,id:string):Promise<LocalRecordMetadata|null>{
+    const file=this.file(category,id);
+    await this.ensure();
+    this.metadataLookups++;
     try{
+      this.metadataChecks++;
       const st=await fs.lstat(file);
+      this.observeIdentity(file,st);
       if(!st.isFile()||st.isSymbolicLink()||st.size>this.maxRecordBytes)return null;
-      this.recordReads++;
-      const raw=await fs.readFile(file,'utf8');
-      const value=JSON.parse(raw) as T;
-      // Finish the metadata handle before a caller immediately replaces this
-      // record; fire-and-forget touches can race Windows atomic publication.
-      await fs.utimes(file,new Date(),new Date()).catch(()=>{});
-      return value;
-    }catch{return null;}
+      return metadata(id,entry(file,path.basename(file),st));
+    }catch(e){if((e as NodeJS.ErrnoException).code==='ENOENT')return null;throw e;}
+  }
+  /** Bounded no-touch snapshot, verifying identity before/after reading.
+   * Recovery hints use this rather than refreshing record eviction times.
+   */
+  async getSnapshot<T=unknown>(category:string,id:string):Promise<{value:T;metadata:LocalRecordMetadata}|null>{
+    const file=this.file(category,id);
+    await this.ensure();
+    for(let attempt=0;attempt<2;attempt++){
+      let fd:Awaited<ReturnType<typeof fs.open>>|undefined;
+      try{
+        this.metadataChecks++;
+        const before=await fs.lstat(file);
+        this.observeIdentity(file,before);
+        if(!before.isFile()||before.isSymbolicLink()||before.size>this.maxRecordBytes)return null;
+        fd=await fs.open(file,'r');
+        this.metadataChecks++;
+        const opened=await fd.stat();
+        if(signature(before)!==signature(opened))continue;
+        const buffer=Buffer.alloc(before.size+1);
+        let n=0;
+        while(n<buffer.length){const r=await fd.read(buffer,n,buffer.length-n,n);if(!r.bytesRead)break;n+=r.bytesRead;}
+        this.recordReads++;
+        this.metadataChecks++;
+        if(n!==before.size||signature(await fd.stat())!==signature(before))continue;
+        this.metadataChecks++;
+        const after=await fs.lstat(file);
+        if(after.isSymbolicLink()||signature(after)!==signature(before))continue;
+        return {value:JSON.parse(buffer.subarray(0,n).toString('utf8')) as T,metadata:metadata(id,entry(file,path.basename(file),after))};
+      }catch(e){if((e as NodeJS.ErrnoException).code==='ENOENT'||e instanceof SyntaxError)return null;throw e;}
+      finally{await fd?.close();}
+    }
+    throw new AgentError('LOCAL_STORE_CONFLICT','Local record changed during snapshot read; retry.');
   }
   async remove(category:string,id:string):Promise<void>{
-    await this.serial(async()=>{await fs.unlink(this.file(category,id)).catch(()=>{});});
+    const file=this.file(category,id);
+    await this.serial(()=>this.lease(async lease=>{
+      const st=await fs.lstat(file).catch((e:NodeJS.ErrnoException)=>{if(e.code==='ENOENT')return null;throw e;});
+      if(!st?.isFile()||st.isSymbolicLink())return;
+      let {entries}=await this.accountingSnapshot(lease.root);
+      let row=entries.find(x=>x.file===file);
+      if(!row||row.signature!==signature(st)){
+        this.clearAccounting();({entries}=await this.accountingSnapshot(lease.root));row=entries.find(x=>x.file===file);
+        if(!row||row.signature!==signature(st))throw new AgentError('LOCAL_STORE_CONFLICT','Record changed before removal.');
+      }
+      const gen=await lease.mark();
+      if(!await this.removeEntry(row,lease.guard))throw new AgentError('LOCAL_STORE_CONFLICT','Record could not be safely removed.');
+      await this.accountCommitted(lease.root,gen);
+    }));
+  }
+  async listMetadata(category:string,limit=100,filterId?:(id:string)=>boolean):Promise<LocalRecordMetadata[]>{
+    if(!NAME.test(category))throw new AgentError('INVALID_ARGUMENT','Invalid local store category.');
+    const root=await this.ensure(),prefix=category+'--';
+    const {entries,incomplete}=await this.scan(root,prefix,id=>ID.test(id)&&(!filterId||filterId(id)));
+    this.requireComplete(incomplete);
+    return entries.sort(newest).slice(0,Math.max(1,Math.min(limit,500))).map(e=>metadata(e.name.slice(prefix.length,-5),e));
   }
   async list<T=unknown>(category:string,limit=100,filterId?:(id:string)=>boolean):Promise<{id:string;value:T;mtimeMs:number;bytes:number}[]>{
     if(!NAME.test(category))throw new AgentError('INVALID_ARGUMENT','Invalid local store category.');
-    const root=await this.ensure();
-    const prefix=category+'--';
-    const entries=(await this.entries(root,prefix,filterId))
-      .sort((a,b)=>b.mtimeMs-a.mtimeMs).slice(0,Math.max(1,Math.min(limit,500)));
+    const root=await this.ensure(),prefix=category+'--';
+    const {entries}=await this.scan(root,prefix,filterId);
+    const selected=entries.sort(newest).slice(0,Math.max(1,Math.min(limit,500)));
     const out:{id:string;value:T;mtimeMs:number;bytes:number}[]=[];
-    for(const entry of entries){
-      const id=entry.name.slice(prefix.length,-5);
-      if(!ID.test(id))continue;
+    for(const row of selected){
+      const id=row.name.slice(prefix.length,-5);
+      if(!ID.test(id)||row.bytes>this.maxRecordBytes)continue;
       try{
         this.recordReads++;
-        const value=JSON.parse(await fs.readFile(entry.file,'utf8')) as T;
-        out.push({id,value,mtimeMs:entry.mtimeMs,bytes:entry.bytes});
+        const value=JSON.parse(await fs.readFile(row.file,'utf8')) as T;
+        out.push({id,value,mtimeMs:row.mtimeMs,bytes:row.bytes});
       }catch{}
     }
     return out;
   }
-  /** Count-based retention never needs to read/parse record payloads.
-   * Serialize with publication and recheck file identity before deleting.
-   * Status-dependent retention (e.g. running fibers) still uses list().
-   */
+  /** Standalone maintenance; callers publishing a record should use put(...,{keep}). */
   async trimCategory(category:string,keep:number):Promise<number>{
-    if(!NAME.test(category)||!Number.isInteger(keep)||keep<1||keep>500)
-      throw new AgentError('INVALID_ARGUMENT','Invalid local store retention arguments.');
-    return this.serial(async()=>{
-      const root=await this.ensure(),prefix=category+'--';
-      const rows=await this.entries(root,prefix,id=>ID.test(id));
-      if(this.scanLimitHit||rows.length<=keep)return 0;
-      rows.sort((a,b)=>b.mtimeMs-a.mtimeMs||a.name.localeCompare(b.name));
-      let removed=0;
-      for(const entry of rows.slice(keep)){
-        try{
-          const current=await fs.lstat(entry.file);
-          if(!current.isFile()||current.isSymbolicLink()||current.size!==entry.bytes||current.mtimeMs!==entry.mtimeMs)continue;
-          await fs.unlink(entry.file);
-          removed++;this.removedRecords++;this.removedBytes+=entry.bytes;
-        }catch{}
-      }
-      return removed;
-    });
+    if(!NAME.test(category))throw new AgentError('INVALID_ARGUMENT','Invalid local store category.');
+    retentionLimit(keep);
+    return this.serial(()=>this.lease(async lease=>{
+      const {entries}=await this.accountingSnapshot(lease.root),prefix=category+'--';
+      if(entries.filter(e=>e.name.startsWith(prefix)&&ID.test(e.name.slice(prefix.length,-5))).length<=keep)return 0;
+      const gen=await lease.mark();
+      const result=await this.trimRows(entries,category,keep,undefined,lease.guard);
+      await this.accountCommitted(lease.root,gen);return result.removed;
+    }));
   }
   async prune():Promise<{bytes:number;records:number;removed:number;removedBytes:number}>{
-    return this.serial(()=>this.pruneLocked());
+    return this.serial(()=>this.lease(lease=>this.pruneLocked(lease)));
   }
   async status():Promise<StoreStatus>{
     const root=await this.ensure();
-    const entries=await this.entries(root);
+    const {entries,incomplete}=await this.scan(root);
+    // An explicit fresh status also invalidates a potentially outdated local
+    // accounting snapshot, including unsupported out-of-band changes.
+    if(this.accounting&&(incomplete||entries.length!==this.accounting.rows.size||entries.some(e=>this.accounting!.rows.get(e.name)?.signature!==e.signature)))this.clearAccounting();
     return {
       name:this.name,root,maxBytes:this.maxBytes,
       bytes:entries.reduce((n,e)=>n+e.bytes,0),records:entries.length,
       lastPruned:this.lastPruned,removedRecords:this.removedRecords,
-      removedBytes:this.removedBytes,scanLimitHit:this.scanLimitHit
+      removedBytes:this.removedBytes,scanLimitHit:this.scanLimitHit,scanIncomplete:incomplete
     };
   }
 }

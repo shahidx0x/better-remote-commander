@@ -43,6 +43,8 @@ import { repeatFailureGuard } from './runtime/repeat-guard.js';
 import {executeToolKernel,attachExecutionOutcome,classifyExecution,trackExecutionOutcome,type ExecutionKind} from './runtime/execution-kernel.js';
 import {requireSourceObservation,sourceObservationMode,automaticSourcePrecondition} from './runtime/source-observations.js';
 import {compactDuplicatedToolText} from './runtime/result-presentation.js';
+import {readOnlyCoalescer} from './runtime/read-only-coalescer.js';
+import {recordToolPerformance} from './runtime/agent-performance.js';
 import {invalidateSemanticProject} from './runtime/semantic-project-search.js';
 import {inferProjectAffinity} from './runtime/project-affinity.js';
 import {runProjectPreflight} from './runtime/preflight-self-heal.js';
@@ -339,6 +341,8 @@ export async function callTool(name: string, args: Args): Promise<ToolResult> {
         .filter((p):p is string=>typeof p==='string'&&!!p)
       :[];
     let semanticTargets:string[]|undefined;
+    const freshnessBarrier=kind==='filesystem_mutation'||SEMANTIC_INVALIDATING_MUTATIONS.has(name)||['run_command','start_process','interact_with_process','set_config_value','git_stage','git_commit','git_push','call_plugin_tool'].includes(name);
+    if(freshnessBarrier)readOnlyCoalescer.beginMutation();
     try{
       // Nested/batched tools may share the remote call ID. Give each
       // individual execution a unique receipt identity to avoid collisions.
@@ -363,6 +367,7 @@ export async function callTool(name: string, args: Args): Promise<ToolResult> {
         }
       }
     }finally{
+      if(freshnessBarrier)readOnlyCoalescer.endMutation();
       // Invalidate after a failed/uncertain write too. A partial mutation
       // might have changed a file even if no successful reply was returned.
       // Native multi-file editors own their locks, so their execution kind
@@ -421,6 +426,7 @@ export async function callTool(name: string, args: Args): Promise<ToolResult> {
         recovery:{...recovery,automaticRetry:false,suggestion:repeated.hint}}};
   }
    const phase=out.isError?'ERROR':out.structuredContent?.pending===true?'PENDING':'OK';
+  recordToolPerformance(TOOL_HANDLERS.has(name)?name:'unknown',durationMs,out,phase);
   const managedId=out.structuredContent?.jobId;
   const note=phase==='PENDING'
     ? ('Job '+(typeof managedId==='string'?managedId:'pending')+' | running locally; not finished')

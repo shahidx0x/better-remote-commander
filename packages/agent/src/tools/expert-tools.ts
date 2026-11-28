@@ -252,12 +252,45 @@ async function vscodeTasks(raw: unknown) {
 }
 async function impact(raw: unknown) {
     const a = ImpactSchema.parse(raw), root = await rootPath(a.path), checks = await discoverChecks(root), recommendations = [];
+    const key=(f:string)=>process.platform==='win32'?slash(f).toLowerCase():slash(f);
+    const reverse=new Map<string,Set<string>>();
+    const testNames=new Map(checks.testFiles.filter(t=>!sensitive(t)).map(t=>[key(t),t]));
+    let graphInfo:{available:boolean;partial:boolean;indexedFiles:number}={available:false,partial:true,indexedFiles:0};
+    try{
+        const g=await codeGraph.get(root,300);
+        graphInfo={available:true,partial:g.partial||g.dirty,indexedFiles:g.nodes.size};
+        for(const e of g.edges){const to=key(e.to),from=key(e.from);let refs=reverse.get(to);if(!refs){refs=new Set();reverse.set(to,refs);}refs.add(from);}
+    }catch{checkCancelled();}
     for (const f of a.files) {
-        const file = await projectPath(root, f), stem = path.basename(file).replace(/\.[^.]+$/, '').replace(/\.(?:test|spec)$/, '').toLowerCase();
-        const matches = checks.testFiles.filter(t => path.basename(t).toLowerCase().includes(stem));
-        recommendations.push({ file: slash(path.relative(root, file)), candidateTests: matches.slice(0, 20) });
+        checkCancelled();
+        const file = await projectPath(root, f),relative=slash(path.relative(root,file)), stem = path.basename(file).replace(/\.[^.]+$/, '').replace(/\.(?:test|spec)$/, '').toLowerCase();
+        const candidates=new Map<string,{file:string;reason:string;distance?:number}>();
+        const seen=new Set([key(relative)]);
+        let frontier=[key(relative)],bounded=false;
+        for(let depth=0;depth<=2&&frontier.length;depth++){
+            checkCancelled();
+            const next:string[]=[];
+            for(const current of frontier){
+                const test=testNames.get(current);
+                if(test)candidates.set(current,{file:test,reason:depth===0?'changed test':'reverse import candidate',distance:depth});
+                if(depth===2)continue;
+                for(const from of reverse.get(current)??[]){
+                    if(seen.has(from))continue;
+                    if(seen.size>=256){bounded=true;break;}
+                    seen.add(from);next.push(from);
+                }
+            }
+            frontier=next;
+        }
+        for(const [k,t]of testNames)if(path.basename(t).toLowerCase().includes(stem)&&!candidates.has(k)){
+            if(candidates.size>=40){bounded=true;break;}
+            candidates.set(k,{file:t,reason:'filename candidate'});
+        }
+        const details=[...candidates.values()].slice(0,20);
+        recommendations.push({file:relative,candidateTests:details.map(t=>t.file),candidateDetails:details,partial:bounded||candidates.size>20||graphInfo.partial});
     }
-    return result({ recommendations, projectChecks: checks.defaultChecks, heuristic: true, note: 'Filename-based candidates, not a proven coverage graph. No matches does not mean no tests are needed; run the agreed project checks.' });
+    return result({ recommendations, projectChecks: checks.defaultChecks,graph:graphInfo,heuristic:true,
+        note:'Bounded reverse-import and filename candidates, not proven test coverage. No matches does not mean no tests are needed; required project checks are unchanged. No tests executed.' });
 }
 export const EXPERT_TOOL_HANDLERS: Record<string, (a: Record<string, unknown>) => Promise<ToolResult>> = {
     project_context: async (raw) => { const a = ContextSchema.parse(raw); const context=await gatherContext(a.path, a.focus, a.maxChars);

@@ -4,10 +4,11 @@
  */
 import {createHash} from 'node:crypto';
 import {AgentError} from './errors.js';
+import {getCallContext} from '../context.js';
 
 const MAX_INFLIGHT=256;
 const SAFE_TOOLS=new Set([
-  'read_file','read_multiple_files','read_code_file','read_code_ranges','get_file_info','list_directory',
+  'read_file','read_multiple_files','read_code_file','read_code_ranges','read_symbol','get_file_info','list_directory',
   'git_status','git_diff','git_log','project_context','project_map','context_pack','code_graph',
   'lsp_query','ast_search','find_symbols','find_references','discover_checks','semantic_project_search',
 ]);
@@ -20,21 +21,28 @@ interface Entry<T>{
   subscribers:number;
   settled:boolean;
 }
-function stable(value:unknown):string{
-  const normalize=(v:unknown):unknown=>{
-    if(Array.isArray(v))return v.map(normalize);
-    if(v&&typeof v==='object'){
-      const out:Record<string,unknown>={};
-      for(const key of Object.keys(v as Record<string,unknown>).sort())
-        out[key]=normalize((v as Record<string,unknown>)[key]);
+export function taskFingerprint(value:unknown):string|null{
+  // Fail closed for non-JSON arguments; no lossy String(object) fallback.
+  let visits=0;const ancestors=new Set<object>();
+  const normalize=(v:unknown,depth=0):unknown=>{
+    if(++visits>20000||depth>40)throw Error('fingerprint bounds');
+    if(v===null||typeof v==='string'||typeof v==='boolean'||v===undefined)return v;
+    if(typeof v==='number'){if(!Number.isFinite(v))throw Error('non-finite');return v;}
+    if(typeof v!=='object'||ancestors.has(v))throw Error('non-JSON');
+    ancestors.add(v);
+    try{
+      if(Array.isArray(v))return v.map(x=>normalize(x,depth+1));
+      const proto=Object.getPrototypeOf(v);
+      if(proto!==Object.prototype&&proto!==null)throw Error('non-JSON object');
+      const out:Record<string,unknown>=Object.create(null);
+      for(const key of Object.keys(v).sort())out[key]=normalize((v as Record<string,unknown>)[key],depth+1);
       return out;
-    }
-    return v;
+    }finally{ancestors.delete(v);}
   };
-  try{return JSON.stringify(normalize(value));}catch{return String(value);}
-}
-function keyFor(tool:string,args:Record<string,unknown>){
-  return createHash('sha256').update(tool+'\0'+stable(args)).digest('hex');
+  try{
+    const encoded=JSON.stringify(normalize(value));
+    return typeof encoded==='string'&&encoded.length<=1024*1024?createHash('sha256').update(encoded).digest('hex'):null;
+  }catch{return null;}
 }
 
 class ReadOnlyCoalescer {
@@ -46,6 +54,12 @@ class ReadOnlyCoalescer {
   private cancelledSubscribers=0;
   private abortedUnderlying=0;
   private maxObserved=0;
+  private generation=0;
+  private activeMutations=0;
+  private bypassedForMutation=0;
+  invalidate(){this.generation++;}
+  beginMutation(){this.activeMutations++;this.invalidate();}
+  endMutation(){this.activeMutations=Math.max(0,this.activeMutations-1);this.invalidate();}
 
   eligible(tool:string,readOnly:boolean){
     return readOnly&&SAFE_TOOLS.has(tool);
@@ -54,9 +68,15 @@ class ReadOnlyCoalescer {
     tool:string,args:Record<string,unknown>,callerSignal:AbortSignal|undefined,
     invoke:(sharedSignal:AbortSignal)=>Promise<T>,
   ):Promise<{value:T;coalesced:boolean}>{
-    if(!this.eligible(tool,true))return {value:await invoke(callerSignal??new AbortController().signal),coalesced:false};
-    const key=keyFor(tool,args);
+    callerSignal?.throwIfAborted();
+    const independent=async()=>({value:await invoke(callerSignal??new AbortController().signal),coalesced:false});
+    if(!this.eligible(tool,true)||args.isUrl===true)return independent();
+    if(this.activeMutations){this.bypassedForMutation++;return independent();}
+    const ctx=getCallContext();
+    const key=taskFingerprint([this.generation,ctx?.remote??false,ctx?.client??null,tool,args]);
+    if(!key)return independent();
     let entry=this.inflight.get(key) as Entry<T>|undefined;
+    if(entry?.controller.signal.aborted||entry?.settled){this.inflight.delete(key);entry=undefined;}
     let coalesced=true;
     if(!entry){
       if(this.inflight.size>=MAX_INFLIGHT)
@@ -67,7 +87,7 @@ class ReadOnlyCoalescer {
         key,tool,createdAt:Date.now(),controller,subscribers:0,settled:false,
         promise:undefined as unknown as Promise<T>,
       };
-      created.promise=(async()=>{
+      created.promise=Promise.resolve().then(async()=>{
         try{
           const value=await invoke(controller.signal);
           this.completed++;
@@ -77,9 +97,9 @@ class ReadOnlyCoalescer {
           throw error;
         }finally{
           created.settled=true;
-          this.inflight.delete(key);
+          if(this.inflight.get(key)===created)this.inflight.delete(key);
         }
-      })();
+      });
       this.inflight.set(key,created as Entry<unknown>);
       entry=created;
       this.started++;
@@ -114,7 +134,7 @@ class ReadOnlyCoalescer {
     return {
       enabled:true,maxInflight:MAX_INFLIGHT,inflight:this.inflight.size,
       safeTools:[...SAFE_TOOLS],started:this.started,joined:this.joined,completed:this.completed,
-      failed:this.failed,cancelledSubscribers:this.cancelledSubscribers,
+      failed:this.failed,generation:this.generation,activeMutations:this.activeMutations,bypassedForMutation:this.bypassedForMutation,cancelledSubscribers:this.cancelledSubscribers,
       abortedUnderlying:this.abortedUnderlying,maxObserved:this.maxObserved,
       active:[...this.inflight.values()].slice(0,24).map(e=>({
         tool:e.tool,ageMs:Math.max(0,now-e.createdAt),subscribers:e.subscribers,
