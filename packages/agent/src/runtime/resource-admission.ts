@@ -8,6 +8,7 @@
  */
 import {AgentError} from './errors.js';
 import {enabledByDefault} from './feature-defaults.js';
+import {systemPressureStatus} from './system-pressure.js';
 
 const DEFAULT_WAIT_MS=10000;
 interface Waiter {
@@ -26,12 +27,13 @@ export class CommandCpuAdmission {
   private recentWaits:number[]=[];
   constructor(private readonly enabled:()=>boolean=()=>enabledByDefault('BRC_SHARED_CPU_BUDGET'),
       private readonly maxActive=1,private readonly lane='CPU: commands and parsers',
-      private readonly maxQueued=24){}
+      private readonly maxQueued=24,private readonly adaptiveCapacity?:()=>number){}
+  private capacity(){return Math.max(1,Math.min(this.maxActive,this.adaptiveCapacity?.()??this.maxActive));}
   status(){
     const sorted=[...this.recentWaits].sort((a,b)=>a-b);
     const percentile=(p:number)=>sorted.length?Math.round(sorted[Math.max(0,Math.ceil(sorted.length*p)-1)]):0;
     return {enabled:this.enabled(),active:this.active,queued:this.queue.length,
-    maxActive:this.maxActive,maxQueued:this.maxQueued,lane:this.lane,
+    maxActive:this.maxActive,effectiveMaxActive:this.capacity(),maxQueued:this.maxQueued,lane:this.lane,
     completed:this.completed,cancelledQueued:this.cancelled,expiredQueued:this.expired,
     rejected:this.rejected,totalWaitMs:Math.round(this.totalWaitMs),maxWaitMs:Math.round(this.maxWaitMs),
     waitP50Ms:percentile(.5),waitP95Ms:percentile(.95),waitSamples:this.recentWaits.length,
@@ -52,7 +54,7 @@ export class CommandCpuAdmission {
     };
   }
   private drain(){
-    while(this.active<this.maxActive && this.queue.length){
+    while(this.active<this.capacity() && this.queue.length){
       const w=this.queue.shift()!;
       if(w.done)continue;
       w.done=true;clearTimeout(w.timeout);
@@ -66,7 +68,7 @@ export class CommandCpuAdmission {
   async acquire(signal?:AbortSignal,maxWaitMs=DEFAULT_WAIT_MS):Promise<()=>void>{
     if(!this.enabled())return ()=>{};
     if(signal?.aborted)throw signal.reason??new AgentError('CANCELLED','Command was cancelled before admission.');
-    if(this.active<this.maxActive && this.queue.length===0){
+    if(this.active<this.capacity() && this.queue.length===0){
       this.recordWait(0);
       this.active++;return this.release();
     }
@@ -104,5 +106,8 @@ export class CommandCpuAdmission {
 export const commandCpuAdmission=new CommandCpuAdmission();
 export const searchIoAdmission=new CommandCpuAdmission(
   ()=>enabledByDefault('BRC_SHARED_IO_BUDGET'),2,'I/O: ripgrep sessions',16);
+export const storageIoAdmission=new CommandCpuAdmission(
+  ()=>enabledByDefault('BRC_SHARED_IO_BUDGET'),2,'I/O: agent-owned storage',64,
+  ()=>['high','critical'].includes(systemPressureStatus().level)?1:2);
 export const pluginStartupAdmission=new CommandCpuAdmission(
   ()=>enabledByDefault('BRC_SHARED_PROCESS_START_BUDGET'),2,'process startup: local plugins',16);

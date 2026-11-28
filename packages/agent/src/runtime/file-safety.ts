@@ -50,7 +50,8 @@ export async function assertHash(file: string, expected: string): Promise<void> 
 export async function atomicWrite(file: string, data: string | Buffer, expectedHash?: string, allowCancelled = false): Promise<void> {
   if (!allowCancelled) checkCancelled();
   const condition = getCallContext()?.writePrecondition;
-  if (condition && await lockKey(condition.path) === await lockKey(file)) {
+  if(condition && await lockKey(condition.path)!==await lockKey(file))throw new AgentError('PATH_CHANGED','Atomic write target differs from its verified source path. No replacement was made.');
+  if (condition) {
     // Never let an intervening external write silently reset an earlier
     // caller-supplied precondition, even when the handler re-reads the file.
     if (expectedHash && expectedHash.toLowerCase() !== condition.sha256.toLowerCase())

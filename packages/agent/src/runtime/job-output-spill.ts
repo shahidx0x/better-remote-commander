@@ -8,19 +8,14 @@
  */
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash } from 'node:crypto';
+import {jobSpillStore} from './bounded-local-store.js';
 import { homeDir } from '../transport/pairing.js';
 
 const MAX_ITEM_BYTES = 2 * 1024 * 1024;
 const MAX_TOTAL_BYTES = 64 * 1024 * 1024;
-const quotaBytes=()=>{
-  const configured=Number(process.env.BRC_JOB_OUTPUT_QUOTA_BYTES);
-  return Number.isFinite(configured)&&configured>0
-    ?Math.min(MAX_TOTAL_BYTES,Math.max(2*1024*1024,Math.floor(configured)))
-    :MAX_TOTAL_BYTES;
-};
+const quotaBytes=()=>jobSpillStore.maxBytes;
 const MAX_FILES = 128;
-const TTL_MS = 7 * 24 * 60 * 60_000;
 const MAX_PAGE_BYTES = 32_000;
 const JOB_ID = /^j[a-z0-9]{7,64}$/;
 const STEP_MAX = 49;
@@ -44,7 +39,7 @@ function cacheVerified(file:string,sha:string,tag:string){
   if(verifiedSpills.size>MAX_VERIFIED)verifiedSpills.delete(verifiedSpills.keys().next().value!);
 }
 export const spillVerificationStatus=()=>({
-  enabled:spillCacheEnabled(),cachedFiles:verifiedSpills.size,maxCachedFiles:MAX_VERIFIED,
+  storage:jobSpillStore.telemetry(),enabled:spillCacheEnabled(),cachedFiles:verifiedSpills.size,maxCachedFiles:MAX_VERIFIED,
   ttlMs:VERIFICATION_TTL_MS,fullHashes,verifiedCacheHits,identityChanges,
   storesOutputInRam:false,
   note:'A fresh SHA-256 is required after file identity/timestamps change or cache expiry. This is a metadata-validated performance optimization, not OS-enforced immutability.'
@@ -85,25 +80,7 @@ function boundedText(input: string): {text:string;partial:boolean} {
   const tail = input.slice(-(budget-Math.floor(budget/4)));
   return {text:head+'\n[... middle output omitted because diagnostic output exceeded its size cap ...]\n'+tail,partial:true};
 }
-let writeLane = Promise.resolve();
-async function prune():Promise<void> {
-  const dir=home();
-  const names=(await fs.readdir(dir)).filter(n=>/^j[a-z0-9]{7,64}\.(?:[0-9]|[1-4][0-9])\.spill$/.test(n));
-  const entries=(await Promise.all(names.map(async name=>{
-    try{
-      const stat=await fs.lstat(path.join(dir,name));
-      return stat.isFile()?{name,bytes:stat.size,mtime:stat.mtimeMs}:null;
-    }catch{return null;}
-  }))).filter((e):e is {name:string;bytes:number;mtime:number}=>!!e).sort((a,b)=>b.mtime-a.mtime);
-  let total=0;
-  const now=Date.now();
-  for (let i=0;i<entries.length;i++){
-    const entry=entries[i];
-    total+=entry.bytes;
-    if (i>=MAX_FILES || total>quotaBytes() || now-entry.mtime>TTL_MS)
-      {verifiedSpills.delete(path.join(dir,entry.name));await fs.unlink(path.join(dir,entry.name)).catch(()=>{});}
-  }
-}
+
 /** Writing a spill is strictly best effort: a full disk must not fail a build. */
 export async function saveJobOutput(
   jobId:string,step:number,full:string,enabled?:boolean
@@ -121,20 +98,11 @@ export async function saveJobOutput(
   }
   const sha256=createHash('sha256').update(data).digest('hex');
   const target:SpillRef={bytes:data.length,sha256,partial:selected.partial};
-  const task=writeLane.catch(()=>{}).then(async()=>{
-    const dir=home();
-    const tmp=destination+'.'+process.pid+'.'+randomBytes(4).toString('hex')+'.tmp';
-    try {
-      await fs.mkdir(dir,{recursive:true,mode:0o700});
-      await fs.writeFile(tmp,data,{flag:'wx',mode:0o600});
-      verifiedSpills.delete(destination);
-      await fs.rename(tmp,destination);
-      await prune();
-      return target;
-    } finally {await fs.unlink(tmp).catch(()=>{});}
-  });
-  writeLane=task.then(()=>{},()=>{});
-  try {return await task;}catch{return null;}
+  try{
+    verifiedSpills.delete(destination);
+    await jobSpillStore.put('spill',jobId+'.'+step,data,{keep:MAX_FILES});
+    return target;
+  }catch{return null;}
 }
 /** Byte offsets are stable across Unicode; never read more than 32 KiB/page. */
 export async function readJobOutput(
@@ -145,7 +113,7 @@ export async function readJobOutput(
   let p:string;
   try{p=fileName(jobId,step);}catch{return null;}
   let fd:Awaited<ReturnType<typeof fs.open>>;
-  try{fd=await fs.open(p,'r');}
+  try{const st=await fs.lstat(p);if(!st.isFile()||st.isSymbolicLink())return null;fd=await fs.open(p,'r');}
   catch(e){if((e as NodeJS.ErrnoException).code==='ENOENT')return null;throw e;}
   try{
     const stat=await fd.stat();

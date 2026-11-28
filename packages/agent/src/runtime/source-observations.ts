@@ -28,7 +28,10 @@ export const sourceObservationStatus=()=>({
  newFilesCanBeCreated:true,
  note:'Default automatic current-file SHA-256 protects against races. Explicit stale hashes on simple edit_block calls may be rebased only if every exact anchor is unique and atomic revalidation passes; ambiguous edits and whole-file writes still fail. BRC_REQUIRE_SOURCE_HASH=1 strictly rejects stale hashes; =0 is legacy. Auto mode does not prove prior user observation; shell/git and specialized mutation paths have their own semantics.'
 });
-export async function automaticSourcePrecondition(tool:string,args:Record<string,unknown>):Promise<string|undefined>{
+let reusedAutomaticHashes=0;
+export function noteAutomaticHashReuse(){reusedAutomaticHashes++;}
+export function automaticHashReuseStatus(){return {reusedAutomaticHashes,scope:'same dispatch; final atomic content check retained'};}
+export async function automaticSourcePrecondition(tool:string,args:Record<string,unknown>):Promise<{path:string;sha256:string}|undefined>{
  if(sourceObservationMode()!=='auto'||!['write_file','edit_block'].includes(tool)||args.expected_sha256!==undefined)
   return undefined;
  const raw=tool==='edit_block'?args.file_path:args.path;
@@ -38,7 +41,7 @@ export async function automaticSourcePrecondition(tool:string,args:Record<string
  try{
   const stat=await fs.stat(canonical);
   if(!stat.isFile()||stat.size>MAX_AUTO_BYTES)return undefined;
-  return sha256(await readBounded(canonical,MAX_AUTO_BYTES));
+  return {path:canonical,sha256:sha256(await readBounded(canonical,MAX_AUTO_BYTES))};
  }catch(error){
   if((error as NodeJS.ErrnoException)?.code==='ENOENT')return undefined;
   throw error;

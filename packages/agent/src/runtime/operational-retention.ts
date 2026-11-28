@@ -13,7 +13,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import {homeDir} from '../transport/pairing.js';
 import {enabledByDefault} from './feature-defaults.js';
-import {jobHistoryStore,processMayBeAlive} from './bounded-local-store.js';
+import {jobHistoryStore,processMayBeAlive,operationalStores} from './bounded-local-store.js';
 
 const DAY=24*60*60_000;
 const MAX_SCAN=4096;
@@ -111,7 +111,10 @@ async function cleanFamily(root:string,policy:Policy,now:number):Promise<Retenti
  }
  // Adopted job history now enforces its own quota with a cooperative
  // lease and live-owner protection. The legacy sweeper must not race it.
- const adoptedJobs=policy.name==='jobs'&&await fs.lstat(path.join(folder,'.brc-owned')).then(s=>s.isFile()&&!s.isSymbolicLink()).catch(()=>false);
+ const adopted=await fs.lstat(path.join(folder,'.brc-owned')).then(s=>s.isFile()&&!s.isSymbolicLink()).catch(()=>false);
+ const adoptedJobs=policy.name==='jobs'&&adopted;
+ const operational=adopted?operationalStores.find(s=>s.name===policy.name):undefined;
+ if(operational){try{Object.assign(result,await operational.maintain(policy.name==='job-output'?'spill':'receipt',policy.maxFiles,now));}catch{result.failures++;}return result;}
  const records:FileInfo[]=[],temps:FileInfo[]=[];
  let handle:Awaited<ReturnType<typeof fs.opendir>>|undefined;
  try{

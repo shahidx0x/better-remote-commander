@@ -25,7 +25,8 @@ import {recoverEditAnchor} from '../runtime/edit-recovery.js';
 import {agentPerformanceStatus} from '../runtime/agent-performance.js';
 import {readOnlyCoalescer} from '../runtime/read-only-coalescer.js';
 import {jobReuseStatus,jobHistoryPerformance} from './jobs.js';
-import {harnessStateStore,semanticCacheStore} from '../runtime/bounded-local-store.js';
+import {harnessStateStore,semanticCacheStore,callOutcomeStore,mutationReceiptStore,jobSpillStore} from '../runtime/bounded-local-store.js';
+import {automaticHashReuseStatus} from '../runtime/source-observations.js';
 import {sourcePageCacheGet,sourcePageCachePut,sourcePageCacheStatus} from '../runtime/source-page-cache.js';
 import {sensitive} from '../runtime/workspace.js';
 
@@ -53,7 +54,7 @@ import {commandEnvironmentStatus} from '../runtime/command-environment.js';
 import {callOutcomeStatus,lookupCallOutcome} from '../runtime/call-outcomes.js';
 import {sourceObservationStatus} from '../runtime/source-observations.js';
 import {resultPresentationStatus} from '../runtime/result-presentation.js';
-import {commandCpuAdmission,searchIoAdmission,pluginStartupAdmission} from '../runtime/resource-admission.js';
+import {storageIoAdmission,commandCpuAdmission,searchIoAdmission,pluginStartupAdmission} from '../runtime/resource-admission.js';
 import {terminalManager} from '../core/terminal-manager.js';
 import {missingFileResponse} from '../runtime/path-diagnostics.js';
 import {terminalJournalStatus} from '../runtime/terminal-journal.js';
@@ -288,7 +289,7 @@ export const CODING_TOOL_HANDLERS:Record<string,(args:Record<string,unknown>)=>P
     // A call's durable metadata is queried separately from the large live
     // diagnostics. This never replays an execution or returns old tool output.
     if(a.lookupCallId)return result({...await lookupCallOutcome(a.lookupCallId)});
-    if(a.performanceOnly){const reuse=readOnlyCoalescer.status();return result({performance:agentPerformanceStatus(),reuse:{readStarted:reuse.started,readJoined:reuse.joined,bypassedForMutation:reuse.bypassedForMutation,jobs:jobReuseStatus()},recovery:recoveryCheckpointPerformance(),verification:verificationPerformanceStatus(),preflight:projectPreflightStatus(),storage:{harness:harnessStateStore.telemetry(),semantic:semanticCacheStore.telemetry(),jobs:jobHistoryPerformance()},sourcePageCache:sourcePageCacheStatus()});}
+    if(a.performanceOnly){const reuse=readOnlyCoalescer.status();return result({performance:agentPerformanceStatus(),reuse:{readStarted:reuse.started,readJoined:reuse.joined,bypassedForMutation:reuse.bypassedForMutation,jobs:jobReuseStatus()},recovery:recoveryCheckpointPerformance(),verification:verificationPerformanceStatus(),preflight:projectPreflightStatus(),storage:{harness:harnessStateStore.telemetry(),semantic:semanticCacheStore.telemetry(),jobs:jobHistoryPerformance(),callOutcomes:callOutcomeStore.telemetry(),mutationReceipts:mutationReceiptStore.telemetry(),jobOutput:jobSpillStore.telemetry(),admission:storageIoAdmission.status()},hashReuse:automaticHashReuseStatus(),terminalOutput:terminalManager.outputWaitStatus(),sourcePageCache:sourcePageCacheStatus()});}
     return result({callOutcomes:callOutcomeStatus(),operations:operationStatus(),latency:activity.metrics(),executionKernel:executionKernelStatus(),loopGuard:repeatFailureGuard.status(),workerPlanCheckpoints:workerPlanCheckpointStatus(),commandEnvironment:commandEnvironmentStatus(),sourceObservations:sourceObservationStatus(),sourcePageCache:sourcePageCacheStatus(),performance:agentPerformanceStatus(),resultPresentation:resultPresentationStatus(),responseWire:resultFrameTelemetry(),resourceLanes:{cpu:commandCpuAdmission.status(),searchIo:searchIoAdmission.status(),pluginStartup:pluginStartupAdmission.status()},commandCpuBudget:commandCpuAdmission.status(),
     managedActivity:{terminalSessions:terminalManager.listActiveSessions().length,
       ripgrepProcesses:searchManager.getActiveSessionCount(),

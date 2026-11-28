@@ -28,6 +28,7 @@ import type { CommandActivityResult } from '../runtime/command-log-summary.js';
 import { getCallContext, withCallContext, type CallContext } from '../context.js';
 import type { CommandProgress } from './brc-tools.js';
 import {jobHistoryStore,processMayBeAlive} from '../runtime/bounded-local-store.js';
+import {redactSettledJobResult,jobRedactionStatus} from '../runtime/job-redaction-cache.js';
 import type { ServerResult } from '../core/types.js';
 import type {ToolResult} from 'brc-shared';
 import type { ToolDefinition } from '../core/tool-definitions.js';
@@ -107,7 +108,7 @@ export function setJobToolExecutor(fn: Executor): void { executor = fn; }
 const CommandStepSchema = z.object({
   command: z.string().min(1).describe('Shell command to run (non-interactive; stdin is closed).'),
   cwd: z.string().optional().describe('Working directory (absolute, inside allowed directories).'),
-  timeout_ms: z.number().int().min(1).optional().describe('Per-command timeout. Default: whatever is left of the job timeout.'),
+  timeout_ms: z.number().int().min(1).optional().describe('Command timeout; defaults to remaining job time.'),
   shell: z.string().optional(),
   raw: z.boolean().optional().describe('Bypass rtk output compression (full output).'),
   maxOutputChars: z.number().int().min(1000).max(1_000_000).optional(),
@@ -200,6 +201,7 @@ export const GetJobArgsSchema = z.object({
 });
 
 export const ListJobsArgsSchema = z.object({
+  metadata_only:z.boolean().optional().describe('IDs and saved times; no stored result bodies.'),
   group: z.string().optional(),
   status: z.enum(['queued', 'running', 'succeeded', 'failed', 'cancelled', 'timed_out', 'interrupted', 'active', 'finished']).optional(),
   limit: z.number().int().min(1).max(500).optional().default(50),
@@ -294,7 +296,7 @@ const runningFileIo: Array<{ jobId: string; access: { paths: string[]; mutating:
 let historyLoaded = false;
 let historyLoading:Promise<void>|undefined;
 let historyFailures=0,cursorPolls=0,emptyCursorPolls=0,avoidedResultSteps=0;
-export function jobHistoryPerformance(){return {...jobHistoryStore.telemetry(),historyFailures,cursorPolls,emptyCursorPolls,avoidedResultSteps};}
+export function jobHistoryPerformance(){return {...jobHistoryStore.telemetry(),historyFailures,cursorPolls,emptyCursorPolls,avoidedResultSteps,redaction:jobRedactionStatus()};}
 
 const isFinished = (j: Job) => j.status !== 'queued' && j.status !== 'running';
 function notifyParallelProgress(job:Job):void {
@@ -623,9 +625,7 @@ function serialisable(job: Job) {
     ?{command:'[command omitted from persisted history]',label:s.label?redactJobOutput(s.label).slice(0,120):undefined}
     :{tool:s.tool,args:{},label:s.label?redactJobOutput(s.label).slice(0,120):undefined});
   return {...rest,steps:safeSteps,
-    results:rest.results.map(r=>({...r,
-      name:r.name.startsWith('$ ')?'$ [command omitted]':redactJobOutput(r.name).slice(0,150),
-      output:redactJobOutput(r.output)}))};
+    results:rest.results.map(redactSettledJobResult)};
 }
 
 async function persist(job:Job):Promise<void>{
@@ -1012,6 +1012,15 @@ export async function handleListJobs(args: unknown): Promise<ServerResult> {
     'Invalid list_jobs arguments: '+parsed.error.message.slice(0,700),
     'Use a valid status, group and a limit between 1 and 500.');
   const a = parsed.data;
+  if(a.metadata_only){
+    if(a.status||a.group)return jobToolError('INVALID_ARGUMENT','metadata_only does not load historical status/group.','Omit status/group or use normal list_jobs.');
+    const live=[...jobs.values()].map(j=>({id:j.id,status:j.status,createdAt:j.createdAt,label:j.label?redactJobOutput(j.label).slice(0,120):undefined,savedAt:null as number|null,bytes:null as number|null}));
+    const known=new Set(live.map(j=>j.id));
+    let historical:Awaited<ReturnType<typeof jobHistoryStore.listMetadata>>=[];
+    try{historical=await jobHistoryStore.listMetadata('job',KEEP_ON_DISK);}catch{historyFailures++;return jobToolError('JOB_HISTORY_UNAVAILABLE','Could not enumerate saved job metadata.','Use active job discovery or retry after inspecting local storage.');}
+    const rows=[...live,...historical.filter(r=>!known.has(r.id)).map(r=>({id:r.id,status:'unknown',createdAt:null,savedAt:r.mtimeMs,bytes:r.bytes,label:undefined}))].sort((a,b)=>(b.createdAt??b.savedAt??0)-(a.createdAt??a.savedAt??0));
+    return {...text(rows.slice(0,a.limit).map(r=>r.id+' '+r.status).join('\n')||'No jobs.'),structuredContent:{jobs:rows.slice(0,a.limit),total:rows.length,hasMore:rows.length>a.limit,metadataOnly:true,note:'Saved historical status is unknown until get_job reads the record; timestamps for unknown jobs are disk modification times.'}};
+  }
   // Old queued/running records become interrupted on restart; only the
   // in-memory registry can contain live jobs. Avoid history I/O here.
   if(a.status!=='active'&&a.status!=='running'&&a.status!=='queued')await loadHistory();
@@ -1211,7 +1220,7 @@ export function buildJobToolDefinitions(): ToolDefinition[] {
     },
     {
       name: 'list_jobs',
-      description: 'List background jobs (newest first), optionally filtered by group or status (queued, running, succeeded, failed, cancelled, timed_out, active, finished). Includes recent jobs from before an agent restart.',
+      description: 'List recent jobs by status/group, including saved history. metadata_only lists IDs without reading result bodies.',
       inputSchema: zodToJsonSchema(ListJobsArgsSchema),
       annotations: { title: 'List jobs', readOnlyHint: true },
     },

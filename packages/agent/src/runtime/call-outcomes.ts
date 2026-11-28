@@ -8,10 +8,9 @@
  * A settled record proves the local handler returned, NOT that a relay/host
  * received or displayed its response. No auto-retry or exactly-once claims.
  */
-import fs from 'node:fs/promises';
-import path from 'node:path';
-import {createHash,randomBytes} from 'node:crypto';
-import {homeDir} from '../transport/pairing.js';
+import {createHash} from 'node:crypto';
+import {callOutcomeStore} from './bounded-local-store.js';
+import {AgentError} from './errors.js';
 import {enabledByDefault} from './feature-defaults.js';
 
 export type CallOutcome='started'|'returned_success'|'reported_failure'|'pending';
@@ -23,17 +22,13 @@ export interface CallOutcomeRecord{
  /** Positive relay acknowledgement after its DB commit, not ChatGPT display. */
  relayJournalConfirmed?:boolean;relayAcknowledgedAt?:number;
 }
-const FILES=128,RETAIN_MS=7*24*60*60_000,FILE_BYTES=4096,MAX_DISK_BYTES=512*1024;
+const FILES=128,RETAIN_MS=7*24*60*60_000,MAX_DISK_BYTES=512*1024;
 const HASH=/^[0-9a-f]{64}$/;
 const VALID_TOOL=/^[a-zA-Z0-9_-]{1,80}$/;
 const JOB_ID=/^j[a-z0-9]{7,64}$/;
 const MAX_JOB_LINKS=50;
-const folder=()=>path.join(homeDir(),'call-outcomes');
 const hash=(id:string)=>createHash('sha256').update(id).digest('hex');
-const recordPath=(hashed:string)=>{
- if(!HASH.test(hashed))throw new Error('Invalid call-outcome hash');
- return path.join(folder(),hashed+'.json');
-};
+
 export const callOutcomesEnabled=()=>enabledByDefault('BRC_CALL_OUTCOME_RECEIPTS');
 const isValid=(r:unknown):r is CallOutcomeRecord=>{
  if(!r||typeof r!=='object')return false;
@@ -52,51 +47,49 @@ const isValid=(r:unknown):r is CallOutcomeRecord=>{
   &&(a.relayAcknowledgedAt===undefined||(Number.isFinite(a.relayAcknowledgedAt)&&a.relayAcknowledgedAt>=a.startedAt));
 };
 let lane:Promise<unknown>=Promise.resolve();
-let writes=0,failedWrites=0,prunes=0;
+let writes=0,failedWrites=0,prunes=0,mergeConflicts=0;
 const serial=<T>(fn:()=>Promise<T>):Promise<T>=>{
  const work=lane.catch(()=>{}).then(fn);
  lane=work.then(()=>{},()=>{});
  return work;
 };
-async function prune():Promise<void>{
- prunes++;
- const dir=folder();
- const names=(await fs.readdir(dir)).filter(n=>HASH.test(n.slice(0,-5))&&n.endsWith('.json'));
- const entries=(await Promise.all(names.map(async name=>{
-  try{const stat=await fs.lstat(path.join(dir,name));return stat.isFile()?{name,at:stat.mtimeMs,size:stat.size}:null;}
-  catch{return null;}
- }))).filter((e):e is {name:string;at:number;size:number}=>!!e)
-  .sort((a,b)=>b.at-a.at);
- let count=0,size=0;
- for(const item of entries){
-  count++;size+=item.size;
-  if(count>FILES-12||size>MAX_DISK_BYTES||Date.now()-item.at>RETAIN_MS)
-   await fs.unlink(path.join(dir,item.name)).catch(()=>{});
- }
-}
-async function write(record:CallOutcomeRecord):Promise<boolean>{
- if(!callOutcomesEnabled()||!isValid(record))return false;
- const body=Buffer.from(JSON.stringify(record),'utf8');
- if(body.length>FILE_BYTES)return false;
- try{
-  return await serial(async()=>{
-   await fs.mkdir(folder(),{recursive:true,mode:0o700});
-   const dest=recordPath(record.idHash);
-   const temp=dest+'.'+process.pid+'.'+randomBytes(4).toString('hex')+'.tmp';
+/** CAS merge retries only local metadata, never a tool or mutation. */
+async function merge(id:string,change:(current:CallOutcomeRecord)=>CallOutcomeRecord|null):Promise<boolean>{
+ if(!callOutcomesEnabled())return false;
+ return serial(async()=>{
+  for(let attempt=0;attempt<5;attempt++){
    try{
-    await fs.writeFile(temp,body,{flag:'wx',mode:0o600});
-    await fs.rename(temp,dest);
-    writes++;
-    if(writes%12===0)await prune();
-    return true;
-   }finally{await fs.unlink(temp).catch(()=>{});}
-  });
- }catch{failedWrites++;return false;}
+    const snap=await callOutcomeStore.getSnapshot<CallOutcomeRecord>('receipt',id);
+    if(!snap||!isValid(snap.value)||snap.value.idHash!==id||Date.now()-snap.metadata.mtimeMs>RETAIN_MS)return false;
+    const next=change(snap.value);
+    if(!next||!isValid(next))return false;
+    if(JSON.stringify(next)===JSON.stringify(snap.value))return true;
+    const published=await callOutcomeStore.put('receipt',id,next,{keep:FILES,expectedRevision:snap.metadata.signature});
+    writes++;prunes+=published.pruned;return true;
+   }catch(error){
+    if(error instanceof AgentError&&error.code==='LOCAL_STORE_REVISION_CONFLICT'){mergeConflicts++;continue;}
+    failedWrites++;return false;
+   }
+  }
+  failedWrites++;return false;
+ });
 }
 export async function beginCallOutcome(callId:string,tool:string):Promise<CallOutcomeRecord|null>{
  if(!callOutcomesEnabled()||typeof callId!=='string'||callId.length<8||callId.length>100||!VALID_TOOL.test(tool))return null;
  const receipt:CallOutcomeRecord={version:1,idHash:hash(callId),tool,startedAt:Date.now(),outcome:'started'};
- return await write(receipt)?receipt:null;
+ return await serial(async()=>{
+  try{
+   const prior=await callOutcomeStore.getSnapshot<CallOutcomeRecord>('receipt',receipt.idHash);
+   if(prior&&isValid(prior.value)&&Date.now()-prior.metadata.mtimeMs<=RETAIN_MS)
+    throw new AgentError('DUPLICATE_CALL','A prior call receipt exists. Inspect the existing outcome; no call was replayed.');
+   const published=await callOutcomeStore.put('receipt',receipt.idHash,receipt,{keep:FILES,expectedRevision:prior?.metadata.signature??null});
+   writes++;prunes+=published.pruned;return receipt;
+  }catch(error){
+   if(error instanceof AgentError&&['DUPLICATE_CALL','LOCAL_STORE_REVISION_CONFLICT','LOCAL_STORE_BUSY','LOCAL_STORE_LEASE_LOST'].includes(error.code))
+    throw new AgentError('DUPLICATE_CALL','A competing call receipt exists. No call was replayed.');
+   failedWrites++;return null; // Retain existing best-effort policy on disk failure.
+  }
+ });
 }
 export async function settleCallOutcome(record:CallOutcomeRecord|null,
   value:{isError?:boolean;structuredContent?:Record<string,unknown>}|undefined,
@@ -109,17 +102,16 @@ export async function settleCallOutcome(record:CallOutcomeRecord|null,
  const rawIds=[value?.structuredContent?.jobId,
    ...(Array.isArray(value?.structuredContent?.jobIds)?value.structuredContent.jobIds:[])];
  const reportedJobIds=rawIds.filter((id):id is string=>typeof id==='string'&&JOB_ID.test(id));
- // The job-link writer runs before dispatch; read its durable record before
- // settling, otherwise a later failed response would erase the earlier link.
- let linkedJobIds:string[]=[];
- try{
-  const current:unknown=JSON.parse(await fs.readFile(recordPath(record.idHash),'utf8'));
-  if(isValid(current)&&current.idHash===record.idHash)linkedJobIds=current.jobIds??[];
- }catch{/* The original call receipt still provides the best available state. */}
- const jobIds=[...new Set([...linkedJobIds,...(record.jobIds??[]),...reportedJobIds])].slice(0,MAX_JOB_LINKS);
- await write({...record,outcome,...(jobIds.length?{jobIds}:{}),settledAt:Date.now(),
-  durationMs:Math.max(0,Math.min(86_400_000,Math.round(durationMs))),
-  ...(errorCode?{errorCode}:{} )});
+ await merge(record.idHash,current=>{
+  // A different incarnation of the same call ID must not be overwritten.
+  if(current.startedAt!==record.startedAt||current.tool!==record.tool)return null;
+  const jobIds=[...new Set([...(current.jobIds??[]),...(record.jobIds??[]),...reportedJobIds])].slice(0,MAX_JOB_LINKS);
+  // The first settled outcome is authoritative; repeat settlement only
+  // contributes newly observed job links.
+  if(current.outcome!=='started')return {...current,...(jobIds.length?{jobIds}:{})};
+  return {...current,outcome,...(jobIds.length?{jobIds}:{}),settledAt:Math.max(current.startedAt,Date.now()),
+   durationMs:Math.max(0,Math.min(86_400_000,Math.round(durationMs))),...(errorCode?{errorCode}:{})};
+ });
 }
 /** Persist job references before dispatch, so a lost MCP reply does not hide the job ID.
  * Never persists command arguments or performs a retry. */
@@ -127,29 +119,17 @@ export async function linkCallJobs(callId:string,jobIds:string[]):Promise<boolea
  if(!callOutcomesEnabled()||typeof callId!=='string'||callId.length<8||callId.length>100||
     !Array.isArray(jobIds)||!jobIds.length||jobIds.length>MAX_JOB_LINKS||
     jobIds.some(id=>typeof id!=='string'||!JOB_ID.test(id)))return false;
- const dest=recordPath(hash(callId));
- try{
-  const stat=await fs.lstat(dest);
-  if(!stat.isFile()||stat.size>FILE_BYTES||stat.size<40)return false;
-  const existing:unknown=JSON.parse(await fs.readFile(dest,'utf8'));
-  if(!isValid(existing)||existing.idHash!==hash(callId))return false;
-  const combined=[...new Set([...(existing.jobIds??[]),...jobIds])].slice(0,MAX_JOB_LINKS);
-  return await write({...existing,jobIds:combined});
- }catch{return false;}
+ return merge(hash(callId),current=>{
+  const combined=[...new Set([...(current.jobIds??[]),...jobIds])].slice(0,MAX_JOB_LINKS);
+  return {...current,jobIds:combined};
+ });
 }
 /** Called only after a relay result_ack received on the authorized WebSocket.
  * Idempotent, disk-only, and never modifies a project or replays a call. */
 export async function acknowledgeCallOutcome(callId:string):Promise<boolean>{
  if(!callOutcomesEnabled()||typeof callId!=='string'||callId.length<8||callId.length>100)return false;
- const idHash=hash(callId);
- try{
-  const filename=recordPath(idHash),stat=await fs.lstat(filename);
-  if(!stat.isFile()||stat.size<40||stat.size>FILE_BYTES)return false;
-  const row:unknown=JSON.parse(await fs.readFile(filename,'utf8'));
-  if(!isValid(row)||row.idHash!==idHash)return false;
-  if(row.relayJournalConfirmed===true)return true;
-  return await write({...row,relayJournalConfirmed:true,relayAcknowledgedAt:Date.now()});
- }catch{return false;}
+ return merge(hash(callId),row=>row.relayJournalConfirmed===true?row:
+  {...row,relayJournalConfirmed:true,relayAcknowledgedAt:Math.max(row.startedAt,Date.now())});
 }
 export interface CallOutcomeLookup{
  found:boolean;outcome?:'uncertain'|'returned_success'|'reported_failure'|'pending';
@@ -163,10 +143,9 @@ export async function lookupCallOutcome(callId:string):Promise<CallOutcomeLookup
   guidance:'No stored call receipt. This does not prove the operation was never executed; check the actual project/job state before retrying.'};
  if(!callOutcomesEnabled()||typeof callId!=='string'||callId.length<8||callId.length>100)return none;
  try{
-  const filename=recordPath(hash(callId));
-  const st=await fs.lstat(filename);
-  if(!st.isFile()||st.size<40||st.size>FILE_BYTES||Date.now()-st.mtimeMs>RETAIN_MS)return none;
-  const data:unknown=JSON.parse(await fs.readFile(filename,'utf8'));
+  const snapshot=await callOutcomeStore.getSnapshot<CallOutcomeRecord>('receipt',hash(callId));
+  if(!snapshot||Date.now()-snapshot.metadata.mtimeMs>RETAIN_MS)return none;
+  const data=snapshot.value;
   if(!isValid(data)||data.idHash!==hash(callId))return none;
   const uncertain=data.outcome==='started';
   return {
@@ -191,7 +170,7 @@ export async function lookupCallOutcome(callId:string):Promise<CallOutcomeLookup
 export const callOutcomeStatus=()=>({
  enabled:callOutcomesEnabled(),retainsPotentialMutationsOnly:true,
  maxFiles:FILES,maxDiskBytes:MAX_DISK_BYTES,retentionDays:7,
- writes,failedWrites,prunes,storesFullResults:false,storesArguments:false,
+ writes,failedWrites,prunes,mergeConflicts,storage:callOutcomeStore.telemetry(),storesFullResults:false,storesArguments:false,
  storesPaths:false,storesRawCallIds:false,automaticReplay:false,
  deliveryAcknowledgementSupported:true
 });

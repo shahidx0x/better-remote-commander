@@ -13,8 +13,9 @@ import {sharedProjectManifest} from './project-manifest.js';
 import {clearSourcePageCache,sourcePageCacheStatus} from './source-page-cache.js';
 import {clearSemanticHotIndex,semanticHotBytes} from './semantic-project-search.js';
 import {clearRecoveryMetadataCache,recoveryCheckpointPerformance} from './recovery-capsule.js';
-import {harnessStateStore,semanticCacheStore,jobHistoryStore} from './bounded-local-store.js';
-const clearAccounting=()=>{harnessStateStore.clearAccounting();semanticCacheStore.clearAccounting();jobHistoryStore.clearAccounting();};
+import {jobRedactionStatus,clearJobRedactionCache} from './job-redaction-cache.js';
+import {harnessStateStore,semanticCacheStore,jobHistoryStore,operationalStores} from './bounded-local-store.js';
+const clearAccounting=()=>{harnessStateStore.clearAccounting();semanticCacheStore.clearAccounting();jobHistoryStore.clearAccounting();for(const store of operationalStores)store.clearAccounting();clearJobRedactionCache();};
 import {sweepOperationalRetention,operationalRetentionStatus} from './operational-retention.js';
 export const CONTEXT_CACHE_BUDGET = 128 * 1024 * 1024;
 let timer: NodeJS.Timeout | undefined, idleTimer: NodeJS.Timeout | undefined;
@@ -54,7 +55,7 @@ export function markToolFinished(): void {
 export function cacheStatus() {
     const graphs = codeGraph.status(), files = projectIndex.status(), parser = codeCacheStatus();
     const workers = workerCoordinator.stats();
-    const estimated = workers.estimatedRetainedBytes + parser.bytes + graphs.reduce((n, g) => n + g.metadataBytes * 2 + g.nodes * 512, 0) + files.reduce((n, f) => n + f.memoryBytes, 0) + sharedProjectManifest.status().retainedBytes + sourcePageCacheStatus().estimatedBytes + semanticHotBytes() + recoveryCheckpointPerformance().estimatedMetadataBytes + harnessStateStore.telemetry().accounting.estimatedBytes + semanticCacheStore.telemetry().accounting.estimatedBytes + jobHistoryStore.telemetry().accounting.estimatedBytes;
+    const estimated = workers.estimatedRetainedBytes + parser.bytes + graphs.reduce((n, g) => n + g.metadataBytes * 2 + g.nodes * 512, 0) + files.reduce((n, f) => n + f.memoryBytes, 0) + sharedProjectManifest.status().retainedBytes + sourcePageCacheStatus().estimatedBytes + semanticHotBytes() + recoveryCheckpointPerformance().estimatedMetadataBytes + harnessStateStore.telemetry().accounting.estimatedBytes + semanticCacheStore.telemetry().accounting.estimatedBytes + jobHistoryStore.telemetry().accounting.estimatedBytes + operationalStores.reduce((n,s)=>n+s.telemetry().accounting.estimatedBytes,0) + jobRedactionStatus().estimatedBytes;
     const hardware = getResourceProfileStatus();
     return { workerCoordination: workers, estimatedRetainedContextBytes: estimated, retainedContextBudgetBytes: CONTEXT_CACHE_BUDGET,
         diskContextCacheBytes: 0, scratchBudgetBytes: SCRATCH_BUDGET, idleCacheTtlMs: IDLE_RELEASE_MS,

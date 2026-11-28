@@ -224,6 +224,33 @@ export class TerminalManager {
   private sessions: Map<number, TerminalSession> = new Map();
   private completedSessions: Map<number, CompletedSession> = new Map();
   private completedBufferedChars = 0;
+  private outputWaiters=new Map<number,Set<()=>void>>();
+  private outputWaitCount=0;
+  private outputWakeups=0;
+  private outputTimeouts=0;
+  outputWaitStatus(){return {pending:this.outputWaitCount,wakeups:this.outputWakeups,timeouts:this.outputTimeouts,pollingIntervals:0};}
+  private notifyOutput(pid:number){for(const fn of this.outputWaiters.get(pid)??[])fn();}
+  /** Await actual output/exit events, not a recurring poll timer. Explicit
+   * cursors consume only stable lines while running; the final fragment is
+   * released when the process closes. Legacy reads can see prompts. */
+  async waitForOutput(pid:number,cursor:number|undefined,timeoutMs:number,signal?:AbortSignal){
+    signal?.throwIfAborted();
+    const initial=this.sessions.get(pid);
+    if(!initial||timeoutMs<=0)return;
+    const ready=()=>{const s=this.sessions.get(pid);if(s!==initial)return true;
+      return cursor===undefined?s.outputLines.length>s.lastReadIndex:cursor<s.evictedLines+Math.max(0,s.outputLines.length-1);};
+    if(ready()||this.outputWaitCount>=64)return;
+    await new Promise<void>((resolve,reject)=>{
+      let done=false,timer:NodeJS.Timeout|undefined;
+      const set=this.outputWaiters.get(pid)??new Set<()=>void>();this.outputWaiters.set(pid,set);
+      const finish=(error?:unknown)=>{if(done)return;done=true;clearTimeout(timer);signal?.removeEventListener('abort',abort);set.delete(wake);if(!set.size&&this.outputWaiters.get(pid)===set)this.outputWaiters.delete(pid);this.outputWaitCount--;if(error)reject(error);else resolve();};
+      const abort=()=>finish(signal?.reason??new Error('Cancelled output wait'));
+      const wake=()=>{if(ready()){this.outputWakeups++;finish();}};
+      set.add(wake);this.outputWaitCount++;
+      timer=setTimeout(()=>{this.outputTimeouts++;finish();},timeoutMs);
+      signal?.addEventListener('abort',abort,{once:true});if(signal?.aborted)abort();else wake();
+    });
+  }
   
   /**
    * Send input to a running process
@@ -450,7 +477,7 @@ export class TerminalManager {
       // waiting for output that will never arrive.
       forwardProcessError = (err: Error) => {
         this.snapshot(session,'interrupted',null);
-        this.sessions.delete(childProcess.pid!);
+        this.sessions.delete(childProcess.pid!);this.notifyOutput(childProcess.pid!);
         exitReason = 'process_exit';
         resolveOnce({
           pid: childProcess.pid!,
@@ -589,7 +616,7 @@ export class TerminalManager {
             this.completedSessions.delete(oldestKey);
           }
 
-          this.sessions.delete(childProcess.pid);
+          this.sessions.delete(childProcess.pid);this.notifyOutput(childProcess.pid);
           this.snapshot(session,'completed',code===null?null:Number(code));
         }
         exitReason = 'process_exit';
@@ -675,6 +702,7 @@ export class TerminalManager {
       session.evictedLines += droppedLines;
       session.lastReadIndex = Math.max(0,session.lastReadIndex-droppedLines);
     }
+    this.notifyOutput(session.pid);
   }
 
   /** Encrypted terminal snapshots are written at most every two seconds,
@@ -707,15 +735,16 @@ export class TerminalManager {
     if(!s||!Number.isSafeInteger(cursor)||cursor<0)return null;
     const oldest=s.evictedLines,from=Math.max(cursor,oldest);
     const index=Math.max(0,from-oldest),take=Math.max(1,Math.min(length,2000));
-    const lines=s.outputLines.slice(index,index+take);
+    const stableCount=active?Math.max(0,s.outputLines.length-1):s.outputLines.length;
+    const lines=s.outputLines.slice(index,Math.min(stableCount,index+take));
     const nextCursor=from+lines.length;
     return {sessionId:s.sessionId,pid,
       lines,readFrom:index,readCount:lines.length,totalLines:s.outputLines.length,
-      remaining:Math.max(0,s.outputLines.length-index-lines.length),
+      remaining:Math.max(0,stableCount-index-lines.length),
       isComplete:!active,exitCode:completed?.exitCode??null,
       runtimeMs:completed?completed.endTime.getTime()-completed.startTime.getTime():undefined,
       evictedLines:oldest,lostOutput:cursor<oldest,oldestAvailableCursor:oldest,
-      nextCursor,hasMore:nextCursor<oldest+s.outputLines.length,
+      nextCursor,hasMore:nextCursor<oldest+stableCount,
       inMemoryBytes:active?.bufferedBytes??(completed?.retainedChars??0),
       bufferCapBytes:MAX_BUFFERED_OUTPUT_BYTES};
   }

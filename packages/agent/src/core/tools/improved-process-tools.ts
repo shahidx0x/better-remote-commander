@@ -1,5 +1,6 @@
 import { terminalManager, MAX_BUFFERED_OUTPUT_CHARS, MAX_BUFFERED_OUTPUT_BYTES } from '../terminal-manager.js';
 import {loadTerminalSnapshot,terminalJournalStatus} from '../../runtime/terminal-journal.js';
+import {getCallContext,checkCancelled} from '../../context.js';
 import { commandManager } from '../command-manager.js';
 import { StartProcessArgsSchema, ReadProcessOutputArgsSchema, InteractWithProcessArgsSchema, ForceTerminateArgsSchema, ListSessionsArgsSchema } from './schemas.js';
 import { capture } from "../utils/capture.js";
@@ -333,50 +334,11 @@ export async function readProcessOutput(args: unknown): Promise<ServerResult> {
 
   // For active sessions with no new output yet, optionally wait for output
   const session = terminalManager.getSession(pid);
-  if (session && (cursor!==undefined?
-      cursor>=session.evictedLines+session.outputLines.length:offset===0)) {
-    // Wait for new output to arrive (only for "new output" reads, not absolute/tail)
-    const waitForOutput = (): Promise<void> => {
-      return new Promise((resolve) => {
-        // Check if there's already new output
-        const currentLines = terminalManager.getOutputLineCount(pid) || 0;
-        if (currentLines > (cursor===undefined?session.lastReadIndex:
-            cursor-session.evictedLines)) {
-          resolve();
-          return;
-        }
-
-        let resolved = false;
-        let interval: NodeJS.Timeout | null = null;
-        let timeout: NodeJS.Timeout | null = null;
-
-        const cleanup = () => {
-          if (interval) clearInterval(interval);
-          if (timeout) clearTimeout(timeout);
-        };
-
-        const resolveOnce = () => {
-          if (resolved) return;
-          resolved = true;
-          cleanup();
-          resolve();
-        };
-
-        // Poll at a modest cadence; process output is already buffered by the terminal manager.
-        interval = setInterval(() => {
-          const newLineCount = terminalManager.getOutputLineCount(pid) || 0;
-          if (newLineCount > (cursor===undefined?session.lastReadIndex:
-              cursor-session.evictedLines)) {
-            resolveOnce();
-          }
-        }, 100);
-
-        // Timeout
-        timeout = setTimeout(resolveOnce, waitTimeoutMs);
-      });
-    };
-
-    await waitForOutput();
+  if(session&&(cursor!==undefined||offset===0)){
+    await terminalManager.waitForOutput(pid,cursor,waitTimeoutMs,getCallContext()?.signal);
+    checkCancelled();
+    if(session_id&&terminalManager.getSessionId(pid)!==session_id)
+      return recoveredTerminalOutput(session_id,cursor,length);
   }
 
   // Read output with pagination

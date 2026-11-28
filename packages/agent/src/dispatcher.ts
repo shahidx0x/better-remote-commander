@@ -41,7 +41,7 @@ import { getCallContext, withCallContext, checkCancelled } from './context.js';
 import { isTermuxRuntime, availableOnTermux } from './runtime/platform-capabilities.js';
 import { repeatFailureGuard } from './runtime/repeat-guard.js';
 import {executeToolKernel,attachExecutionOutcome,classifyExecution,trackExecutionOutcome,type ExecutionKind} from './runtime/execution-kernel.js';
-import {requireSourceObservation,sourceObservationMode,automaticSourcePrecondition} from './runtime/source-observations.js';
+import {requireSourceObservation,sourceObservationMode,automaticSourcePrecondition,noteAutomaticHashReuse} from './runtime/source-observations.js';
 import {compactDuplicatedToolText} from './runtime/result-presentation.js';
 import {readOnlyCoalescer} from './runtime/read-only-coalescer.js';
 import {recordToolPerformance} from './runtime/agent-performance.js';
@@ -302,7 +302,7 @@ export async function callTool(name: string, args: Args): Promise<ToolResult> {
       const replayableAppend=name==='write_file'&&args.mode==='append'&&
         typeof args.append_id==='string';
       const freshHash=replayableAppend?undefined:await automaticSourcePrecondition(name,args);
-      if(freshHash)args={...args,expected_sha256:freshHash};
+      if(freshHash)args={...args,expected_sha256:freshHash.sha256};
       if(!replayableAppend)await requireSourceObservation(name,args);
       if((name==='write_file'||name==='edit_block')&&!replayableAppend&&args.expected_sha256!==undefined){
         if(typeof args.expected_sha256!=='string'||!/^[a-fA-F0-9]{64}$/.test(args.expected_sha256))throw new AgentError('INVALID_ARGUMENT','expected_sha256 must be 64 hex characters.');
@@ -312,7 +312,13 @@ export async function callTool(name: string, args: Args): Promise<ToolResult> {
         let checkedHash=args.expected_sha256;
         let rebased=false;
         try {
-          await assertHash(validated,checkedHash);
+          // Reuse the digest just computed from exact source bytes inside
+          // this write lock, only for atomic replacement. Append/non-atomic
+          // paths and explicit caller hashes keep their separate check.
+          const same= freshHash&&(process.platform==='win32'?freshHash.path.toLowerCase()===validated.toLowerCase():freshHash.path===validated);
+          if(freshHash&&!same)throw new AgentError('PATH_CHANGED','Source path changed after automatic hash observation. No write was made.');
+          if(same&&name==='write_file'&&args.mode==='rewrite')noteAutomaticHashReuse();
+          else await assertHash(validated,checkedHash);
         } catch (err) {
           if(!(err instanceof AgentError) || err.code!=='FILE_CONFLICT')throw err;
           // Only exact, unique, short text edits may be safely rebased in auto
