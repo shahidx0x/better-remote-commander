@@ -44,6 +44,8 @@ import {adaptiveToolBudget,projectAdaptiveToolResult,adaptiveFinalText,compactSt
 import {getVerificationEvidence,isTrackedMutation,isVerificationOperation} from './verification-evidence.js';
 import {SpecialistRoutingPolicy,specialistPolicyStatus} from './specialist-policy.js';
 import {codeModeHelp} from './code-mode-help.js';
+import {compactReadStepReport} from './context-reuse.js';
+import {resultPresentationMode} from './result-presentation.js';
 
 type Args = Record<string,unknown>;
 type Executor = (name:string,args:Args)=>Promise<ToolResult>;
@@ -60,6 +62,7 @@ export const CodeModeArgsSchema=z.object({
     'PARALLEL FIRST for suitable independent coding work: tools.parallelSafe for reads/searches/explicit run_command calls; omit max_concurrency for hardware/load-adapted lightweight fanout up to 6. Concurrent outer code_mode calls when supported. Await dependencies; serialize competing writes. Start with await tools.help(). Features: tools.help("features"). Ordinary calls/specialists stay sequential. QuickJS body ending with return; no Node/fs/fetch.'),
   max_runtime_ms:z.number().int().min(1000).max(105_000).optional().default(85_000).describe(
     'Total workflow deadline. For long builds use tools.call("spawn_job",...) and inspect the returned job ID in a later MCP call.'),
+  report:z.enum(['compact','full']).optional().default('compact').describe('Compact summarizes repeated ordinary successful reads; full retains every step. Errors, writes and pending jobs remain visible.'),
   max_calls:z.number().int().min(1).max(96).optional().default(48).describe(
     'Maximum nested local tool invocations. Tool discovery does not count against this budget.'),
 });
@@ -68,7 +71,7 @@ export const CodeModeArgsSchema=z.object({
 // These methods reuse existing BRC tools; they do not widen the account's
 // allowedDirectories or bypass normal command, file and plugin policies.
 export const CODE_MODE_ALLOWED_TOOLS=new Set([
-  'read_file','read_multiple_files','read_code_file','list_directory','get_file_info',
+  'read_file','read_multiple_files','read_code_file','read_code_ranges','read_symbol','list_directory','get_file_info',
   'start_search','get_more_search_results','stop_search','list_searches',
   'project_context','project_map','context_pack','code_graph','lsp_query',
   'write_file','edit_block','edit_files','apply_patch','create_directory','move_file','delete_file',
@@ -97,7 +100,7 @@ const CODE_MODE_VIRTUAL_TOOLS:ToolDefinition[]=[
       }}},
       max_concurrency:{type:'integer',minimum:1,maximum:MAX_LIGHTWEIGHT_PARALLELISM,default:MAX_LIGHTWEIGHT_PARALLELISM},
       timeout_ms:{type:'integer',minimum:1000,maximum:100000},
-      output_chars:{type:'integer',minimum:200,maximum:16000}
+      output_chars:{type:'integer',minimum:200,maximum:16000},preflight:{type:'boolean',description:'Check eligibility and dependencies without executing any tools.'}
     }},annotations:{readOnlyHint:false,destructiveHint:true}
   },
   {
@@ -155,7 +158,8 @@ const CODE_MODE_VIRTUAL_TOOLS:ToolDefinition[]=[
     description:'Store/read/search/drop large intermediate results locally instead of returning them through the calling AI. Automatic large nested tool responses also include a local resultHandle.',
     inputSchema:{type:'object',required:['op'],properties:{
       op:{type:'string',enum:['store','get','drop']},id:{type:'string'},value:{},label:{type:'string'},
-      query:{type:'string'},offset:{type:'integer',minimum:0},length:{type:'integer',minimum:200,maximum:32768}
+      query:{type:'string',maxLength:512},offset:{type:'integer',minimum:0},length:{type:'integer',minimum:200,maximum:32768},
+      limit:{type:'integer',minimum:1,maximum:20},contextBefore:{type:'integer',minimum:0,maximum:4096},contextAfter:{type:'integer',minimum:0,maximum:4096},caseSensitive:{type:'boolean'},peek:{type:'boolean'}
     }},annotations:{readOnlyHint:false,destructiveHint:false}
   },
   {
@@ -254,11 +258,26 @@ function schemaAsTs(raw:unknown,depth=0):string{
   if(s.type==='integer')return 'number';
   return 'unknown';
 }
+function parallelEligibility(def:ToolDefinition|undefined,name:string){
+  const eligible=!!def&&CODE_MODE_ALLOWED_TOOLS.has(name)&&!PARALLEL_SAFE_STATEFUL_DENY.has(name)&&(def.annotations?.readOnlyHint===true||name==='run_command');
+  return {eligible,mode:eligible?(name==='start_search'?'blocking_search':name==='run_command'?'explicit_command':'read'):'sequential_only',...(name==='start_search'?{requires:{wait:true}}:{})};
+}
+function scriptDiagnostic(message:string){
+  if(/cannot read property|of undefined|of null|undefined is not an object/i.test(message))
+    return {kind:'GUEST_MISSING_FIELD',suggestion:'A script accessed a missing field. Inspect the returned structuredContent, isError, outputTruncated and resultUnavailable before accessing nested fields. Use tools.describe(name) and narrow/read the exact missing result; do not rerun completed mutations.'};
+  if(/not a function|not iterable|not an object/i.test(message))
+    return {kind:'GUEST_WRONG_TYPE',suggestion:'The script used the wrong value shape. parallelSafe returns an envelope with results, not a raw array. Inspect exact tool reply fields and use Array.isArray before iterating.'};
+  if(/not defined|uninitialized variable/i.test(message))
+    return {kind:'GUEST_UNKNOWN_NAME',suggestion:'Check variable declarations and tool names. The guest has only the documented tools API and standard JavaScript, not Node.js or host globals.'};
+  if(/unexpected token|expecting |syntax error|unterminated|invalid assignment/i.test(message))
+    return {kind:'GUEST_SYNTAX',suggestion:'Correct the JavaScript syntax and quoting before submitting another workflow. Verify any earlier mutations before retrying.'};
+  return {kind:'GUEST_OTHER',suggestion:'Inspect the returned guest error and completed tool steps, then correct the script. Use tools.describe and tools.help("errors"); do not replay completed or uncertain mutations.'};
+}
 function describe(def:ToolDefinition):Record<string,unknown>{
   const signature='declare const tools: { call(name: '+JSON.stringify(def.name)+
     ', args: '+schemaAsTs(def.inputSchema)+'): Promise<ToolResult> };';
   return {name:def.name,description:def.description.slice(0,5000),
-    inputSchema:def.inputSchema,types:signature.slice(0,6000)};
+    inputSchema:def.inputSchema,types:signature.slice(0,6000),parallelSafe:parallelEligibility(def,def.name)};
 }
 function search(catalog:ToolDefinition[],query:string):unknown {
   const terms=query.toLowerCase().trim().split(/[^a-z0-9_]+/).filter(x=>x.length>1).slice(0,12);
@@ -270,7 +289,7 @@ function search(catalog:ToolDefinition[],query:string):unknown {
       (name===term?12:name.includes(term)?6:0)+(desc.includes(term)?1:0),0);
     return {def,score};
   }).filter(x=>x.score>0).sort((a,b)=>b.score-a.score||a.def.name.localeCompare(b.def.name));
-  return hits.slice(0,12).map(x=>({name:x.def.name,description:x.def.description.slice(0,180)}));
+  return hits.slice(0,12).map(x=>({name:x.def.name,description:x.def.description.slice(0,180),parallelSafe:parallelEligibility(x.def,x.def.name).eligible}));
 }
 async function toolReply(result:ToolResult,label:string):Promise<{value:Record<string,unknown>;truncated:boolean;handle?:{id:string;label:string;bytes:number;originalBytes:number;partial:boolean;local:boolean;storageQuotaBytes:number}}>{
   const content=Array.isArray(result.content)?result.content:[];
@@ -697,6 +716,10 @@ export async function executeCodeMode(
       if(!Array.isArray(a.calls)||a.calls.length<1||a.calls.length>16)
         return {ok:false,error:{code:'INVALID_ARGUMENT',message:'tools.parallelSafe requires 1-16 calls.'}};
       const safeCalls:Array<Record<string,unknown>>=[];
+      const planOnly=a.preflight===true;
+      const rejectPlan=(code:string,message:string,index:number,tool:string):RpcReply=>planOnly
+        ?{ok:true,value:{eligible:false,noCallsStarted:true,denied:{index,tool,code,message},results:[]}}
+        :{ok:false,error:{code,message}};
       for(let i=0;i<a.calls.length;i++){
         const raw=a.calls[i];
         if(!raw||typeof raw!=='object'||Array.isArray(raw))
@@ -704,25 +727,27 @@ export async function executeCodeMode(
         const item=raw as Record<string,unknown>;
         const tool=typeof item.tool==='string'?item.tool:'';
         const def=names.get(tool);
-        if(!def||(def.annotations?.readOnlyHint!==true&&tool!=='run_command')||PARALLEL_SAFE_STATEFUL_DENY.has(tool))
-          return {ok:false,error:{code:'PARALLEL_SAFE_TOOL_DENIED',
-            message:'parallelSafe accepts independent verified reads and explicit run_command calls; '+(tool||'call #'+(i+1))+' is not eligible. Keep stateful calls and direct file mutations separate, or use independent outer code_mode workflows. No calls were started. See tools.help("parallelism").'}};
+        if(!parallelEligibility(def,tool).eligible)
+          return rejectPlan('PARALLEL_SAFE_TOOL_DENIED','parallelSafe accepts independent verified reads and explicit run_command calls; '+(tool||'call #'+(i+1))+' is not eligible. Keep stateful calls and direct file mutations separate, or use independent outer code_mode workflows. No calls were started. See tools.describe(name).parallelSafe and tools.help("parallelism").',i,tool);
         if(!item.args||typeof item.args!=='object'||Array.isArray(item.args))
           return {ok:false,error:{code:'INVALID_ARGUMENT',message:'parallelSafe call #'+(i+1)+' requires args object.'}};
         const args=item.args as Args;
         // Blocking searches own their sessions and settle before returning.
         // Never admit a streaming search or change an explicit wait:false.
         if(tool==='start_search'&&args.wait!==undefined&&args.wait!==true)
-          return {ok:false,error:{code:'PARALLEL_SAFE_TOOL_DENIED',
-            message:'parallelSafe requires start_search with wait:true (omitted wait defaults to true here). For streaming searches use sequential tools.call or independent concurrent outer code_mode workflows. No calls were started. See tools.help("parallelism").'}};
+          return rejectPlan('PARALLEL_SAFE_TOOL_DENIED','parallelSafe requires start_search with wait:true (omitted wait defaults to true here). For streaming searches use sequential tools.call or independent concurrent outer code_mode workflows. No calls were started. See tools.help("parallelism").',i,tool);
         const deps=Array.isArray(item.depends_on)?item.depends_on:[];
-        if(deps.some(x=>!Number.isInteger(x)||Number(x)<0||Number(x)>=i)||new Set(deps.map(Number)).size!==deps.length)
-          return {ok:false,error:{code:'INVALID_DEPENDENCY',
-            message:'parallelSafe depends_on must contain unique earlier zero-based call indices.'}};
+        if((item.depends_on!==undefined&&!Array.isArray(item.depends_on))||deps.some(x=>!Number.isInteger(x)||Number(x)<0||Number(x)>=i)||new Set(deps.map(Number)).size!==deps.length)
+          return rejectPlan('INVALID_DEPENDENCY','parallelSafe depends_on must contain unique earlier zero-based call indices.',i,tool);
         safeCalls.push({tool,args:tool==='start_search'?{...args,wait:true}:args,depends_on:deps.map(Number)});
       }
       if(calls+safeCalls.length>input.max_calls)
-        return {ok:false,error:{code:'CODE_MODE_CALL_LIMIT',message:'parallelSafe would exceed the nested tool call budget.'}};
+        return rejectPlan('CODE_MODE_CALL_LIMIT','parallelSafe would exceed the nested tool call budget.',-1,'parallel_safe');
+      if(planOnly){
+        const requested=typeof a.max_concurrency==='number'?Math.trunc(a.max_concurrency):MAX_LIGHTWEIGHT_PARALLELISM;
+        const adaptive=adaptiveTaskConcurrency(safeCalls,requested);
+        return {ok:true,value:{eligible:true,noCallsStarted:true,submitted:safeCalls.length,capacity:adaptive.available,batchLimit:adaptive.effective,results:[]}};
+      }
       calls+=safeCalls.length-1; // runToolCall below accounts for the wrapper call.
       for(const call of safeCalls)if(call.args&&typeof call.args==='object'&&!Array.isArray(call.args))
         rememberPaths(call.args as Args);
@@ -763,7 +788,8 @@ export async function executeCodeMode(
           ...(metadataCompacted||text.length>Math.floor(resultBudget/2)||structuredContent?.outputTruncated===true?{outputTruncated:true}:{})};
         results[index]=limited(value,resultBudget+1).length<=resultBudget?value:{
           text:'Result exceeds the per-call budget. Inspect the job output or request a narrower read before deriving edits.',
-          isError:!!result.isError,pending:result.structuredContent?.pending===true,outputTruncated:true,
+          isError:!!result.isError,pending:result.structuredContent?.pending===true,outputTruncated:true,resultUnavailable:true,
+          structuredContent:{outputTruncated:true,resultUnavailable:true,...(result.structuredContent?.error?{error:result.structuredContent.error}:{})},
           ...(inspectedJobId?{jobId:inspectedJobId}:{}),
         };
       };
@@ -944,7 +970,8 @@ export async function executeCodeMode(
           if(typeof a.id!=='string')return {ok:false,error:{code:'INVALID_ARGUMENT',message:'Result handle get requires id.'}};
           const value=await readResultHandle({id:a.id,
             offset:typeof a.offset==='number'?a.offset:undefined,length:typeof a.length==='number'?a.length:undefined,
-            query:typeof a.query==='string'?a.query:undefined});
+            query:typeof a.query==='string'?a.query:undefined,
+            limit:typeof a.limit==='number'?a.limit:undefined,contextBefore:typeof a.contextBefore==='number'?a.contextBefore:undefined,contextAfter:typeof a.contextAfter==='number'?a.contextAfter:undefined,caseSensitive:a.caseSensitive===true,peek:a.peek===true});
           consumedContinuationHandles.add(a.id);
           return {ok:true,value};
         }
@@ -1290,6 +1317,12 @@ export async function executeCodeMode(
           const out=failureWithSteps('CODE_MODE_SCRIPT_FAILED',message.message.slice(0,900));
           out.structuredContent={...out.structuredContent,executionId:execution.id,traceId:trace.record.id,resumed};
           const causeCode=bridgeFailures.get(message.message.slice(0,900));
+          if(!causeCode){
+            const diagnostic=scriptDiagnostic(message.message);
+            out.structuredContent.scriptDiagnostic=diagnostic.kind;
+            out.structuredContent.recovery={automaticRetry:false,suggestion:diagnostic.suggestion,...(steps.length?{lastCompletedTool:steps.at(-1)?.tool}:{})};
+            out.content.push({type:'text',text:'SCRIPT RECOVERY: '+diagnostic.suggestion});
+          }
           if(causeCode){
             const original=out.structuredContent.error as Record<string,unknown>;
             const guidance=failure(new AgentError(causeCode,message.message.slice(0,900))).structuredContent?.recovery;
@@ -1332,11 +1365,18 @@ export async function executeCodeMode(
           const parallelLine=parallelism?'\nPARALLEL PLAN | capacity '+parallelism.capacity+
             ' | submitted '+parallelism.submitted+' | requested '+parallelism.requested+
             ' | batch limit '+parallelism.batchLimit+'\n'+(parallelism.guidance??''):'';
+          const fullReport=input.report==='full'||process.env.BRC_CODE_MODE_STEP_REPORT==='full'||resultPresentationMode()==='legacy';
+          const stepReport=compactReadStepReport(steps,fullReport);
+          // The exact returned value is already in structuredContent.result.
+          // Do not duplicate large clean results in text unless legacy/full is requested.
+          const duplicate=!fullReport&&!pending&&!failedSteps.length&&!outputTruncated&&rendered.length>2048;
+          const finalText=duplicate?'Full result is available in structuredContent.result (duplicate text omitted).':rendered;
+          const omitted=stepReport.stepReport?.omittedSuccessfulReads??0;
           const out:ToolResult={
-            content:[{type:'text',text:summary+parallelLine+'\n'+rendered}],
+            content:[{type:'text',text:summary+parallelLine+(omitted?' | '+omitted+' repeated read reports compacted':'')+'\n'+finalText}],
             structuredContent:{
               result:outputTruncated?undefined:resultValue,...(finalHandle?{resultHandle:finalHandle}:{}),
-              steps,completedCalls:steps.length,
+              ...stepReport,completedCalls:steps.length,
               status,allCallsSucceeded:failedSteps.length===0,
               pending,pendingJobs,executionCompleted:!pending,
               unawaitedCallsDrained:unawaitedCalls,outputTruncated,

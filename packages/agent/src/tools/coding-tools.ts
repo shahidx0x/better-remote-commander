@@ -20,8 +20,10 @@ import { toolHistory } from '../core/utils/toolHistory.js';
 import { operationStatus, cancelOperation } from '../runtime/operations.js';
 import { checkCancelled, getCallContext, withCallContext } from '../context.js';
 import {DEFAULT_READ_CHARS} from '../runtime/read-budget.js';
+import {ContextReceiptSchema,sourcePageReceipt} from '../runtime/context-reuse.js';
+import {recoverEditAnchor} from '../runtime/edit-recovery.js';
 
-const SnapshotSchema = z.object({ path:z.string().min(1), offset:z.number().int().min(0).default(0), length:z.number().int().min(1).max(2000).default(200), charOffset:z.number().int().min(0).optional(), charLength:z.number().int().min(1).max(100000).default(DEFAULT_READ_CHARS), maxChars:z.number().int().min(1000).max(100000).optional().describe('Text budget for source line reads, default 12000. Larger reads require an explicit budget; follow next for contiguous source.') });
+const SnapshotSchema = z.object({ path:z.string().min(1), ifNoneMatch:ContextReceiptSchema, offset:z.number().int().min(0).default(0), length:z.number().int().min(1).max(2000).default(200), charOffset:z.number().int().min(0).optional(), charLength:z.number().int().min(1).max(100000).default(DEFAULT_READ_CHARS), maxChars:z.number().int().min(1000).max(100000).optional().describe('Text budget for source line reads, default 12000. Larger reads require an explicit budget; follow next for contiguous source.') });
 const ContextSchema = z.object({ path:z.string().min(1), pattern:z.string().min(1), literalSearch:z.boolean().default(true), filePattern:z.string().optional(), maxResults:z.number().int().min(1).max(50).default(10), contextLines:z.number().int().min(0).max(30).default(5) });
 const EditSchema = z.object({ old_string:z.string().min(1), new_string:z.string(), expected_replacements:z.number().int().min(1).max(10000).default(1) });
 const EditFilesSchema = z.object({ files:z.array(z.object({ path:z.string().min(1), expected_sha256:z.string().regex(/^[a-fA-F0-9]{64}$/), edits:z.array(EditSchema).min(1).max(100) })).min(1).max(16), dryRun:z.boolean().default(false) });
@@ -69,21 +71,26 @@ import {mutationChainStatus} from '../runtime/mutation-chain.js';
 
 export async function snapshot(file:string, offset=0, length=200, charOffset?:number, charLength=DEFAULT_READ_CHARS, maxChars?:number) {
   file=await validatePath(file);
-  const bytes=await readBounded(file,8*1024*1024), content=decodeCode(bytes), lines=content.split('\n');
+  const bytes=await readBounded(file,8*1024*1024);
+  return snapshotFromBytes(file,bytes,sha256(bytes),offset,length,charOffset,charLength,maxChars);
+}
+function snapshotFromBytes(file:string,bytes:Buffer,digest:string,offset:number,length:number,charOffset:number|undefined,charLength:number,maxChars?:number){
+  const content=decodeCode(bytes);
   if(charOffset!==undefined) {
     const text=content.slice(charOffset,charOffset+Math.min(charLength,maxChars??charLength));
     const hasMore=charOffset+text.length<content.length;
-    return {path:file,sha256:sha256(bytes),sizeBytes:bytes.length,mode:'characters',
+    return {path:file,sha256:digest,sizeBytes:bytes.length,mode:'characters',
       charOffset,charLength:text.length,totalChars:content.length,text,truncated:hasMore,
       nextCharOffset:hasMore?charOffset+text.length:null,
       next:hasMore?{tool:'read_code_file',args:{path:file,charOffset:charOffset+text.length,charLength,...(maxChars?{maxChars}:{})}}:null,
       note:hasMore?'Request nextCharOffset to continue, do not treat partial source as complete.':'Character range complete.'};
   }
+  const lines=content.split('\n');
   const selected=lines.slice(offset,offset+length).join('\n'),text=selected.slice(0,maxChars??DEFAULT_READ_CHARS);
   const oversized=selected.length>text.length, hasMore=oversized||offset+length<lines.length;
   let startChar=0;
   for(let i=0;i<Math.min(offset,lines.length);i++)startChar+=lines[i].length+1;
-  return {path:file,sha256:sha256(bytes),sizeBytes:bytes.length,offset,
+  return {path:file,sha256:digest,sizeBytes:bytes.length,offset,
     length:Math.min(length,Math.max(0,lines.length-offset)),totalLines:lines.length,text,startCharOffset:startChar,totalChars:content.length,
     truncated:hasMore,moreLines:offset+length<lines.length,
     ...(oversized?{nextCharOffset:startChar+text.length,characterTruncated:true}:{}),
@@ -93,7 +100,12 @@ export async function snapshot(file:string, offset=0, length=200, charOffset?:nu
 }
 async function readCodeFile(raw:unknown):Promise<ToolResult> {
  const a=SnapshotSchema.parse(raw);
- try{return result(await snapshot(a.path,a.offset,a.length,a.charOffset,a.charLength,a.maxChars));}
+ try{
+  const file=await validatePath(a.path),bytes=await readBounded(file,8*1024*1024),digest=sha256(bytes);
+  const receipt=sourcePageReceipt(file,digest,[a.offset,a.length,a.charOffset,a.charLength,a.maxChars]);
+  if(receipt===a.ifNoneMatch)return result({path:file,sha256:digest,sizeBytes:bytes.length,receipt,notModified:true,note:'Same source page. Reuse the previously received page and its pagination; omit ifNoneMatch for full source.'});
+  return result({...snapshotFromBytes(file,bytes,digest,a.offset,a.length,a.charOffset,a.charLength,a.maxChars),receipt});
+ }
  catch(e){
   const code=errorCode(e);
   if(code==='ENOENT')return missingFileResponse(a.path);
@@ -151,19 +163,15 @@ async function readCodeContext(raw:unknown):Promise<ToolResult> {
 }
 
 function editMismatch(code:string,message:string,file:string,hash:string,content:string,wanted:string,fileIndex:number,editIndex:number,actual:number){
-  const probe=wanted.split(/\r?\n/).find(line=>line.trim().length>=6)?.slice(0,96);
-  const candidateLines:number[]=[];
-  if(probe)for(let at=content.indexOf(probe);at>=0&&candidateLines.length<5;at=content.indexOf(probe,at+probe.length)){
-    let line=1;for(let n=content.indexOf('\n');n>=0&&n<at;n=content.indexOf('\n',n+1))line++;
-    candidateLines.push(line);
-  }
+  const hints=recoverEditAnchor(content,wanted,actual);
+  const {candidateLines}=hints;
   const next={tool:'read_code_file',args:{path:file,offset:Math.max(0,(candidateLines[0]??1)-4),length:30,maxChars:6000}};
   const out=failure(new AgentError(code,message));
   out.structuredContent={...out.structuredContent,changed:false,currentSha256:hash,
-    failedFileIndex:fileIndex,failedEditIndex:editIndex,actualReplacements:actual,candidateLines,next,
+    failedFileIndex:fileIndex,failedEditIndex:editIndex,actualReplacements:actual,...hints,next,
     recovery:{automaticRetry:false,retryUnchanged:false,next,
-      suggestion:'No files were written. Read the exact current source window/hash, then correct a unique anchor. Candidate lines are hints, not permission to apply approximate edits.'}};
-  out.content.push({type:'text',text:'CURRENT_SHA256: '+hash+'\nNEXT_READ: '+JSON.stringify(next)});
+      suggestion:'No files were written. Inspect candidateWindows/currentAnchor and currentSha256; correct exact anchors and replacement indentation. If the returned context is insufficient, follow next. Candidate lines are hints, not permission to apply approximate edits.'}};
+  out.content.push({type:'text',text:'CURRENT_SHA256: '+hash+'\nRECOVERY_CONTEXT: '+JSON.stringify(hints)+'\nNEXT_READ: '+JSON.stringify(next)});
   return out;
 }
 
@@ -184,7 +192,8 @@ async function editFiles(raw:unknown):Promise<ToolResult> {
       const original=decodeCode(before);
       let content=original;
       const crlf=content.includes('\r\n');
-      const normalize=(s:string)=>crlf?s.replace(/\r?\n/g,'\r\n'):s;
+      const homogeneousCrlf=crlf&&!/(^|[^\r])\n/.test(content);
+      const normalize=(s:string)=>homogeneousCrlf?s.replace(/\r?\n/g,'\r\n'):!crlf?s.replace(/\r\n/g,'\n'):s;
       const staleHash=beforeHash!==f.expected_sha256.toLowerCase();
       let safelyRebased=false;
       let alreadyApplied=true;
@@ -196,8 +205,8 @@ async function editFiles(raw:unknown):Promise<ToolResult> {
           alreadyApplied=false;
           if(staleHash)safelyRebased=true;
         }else if(count===0){
-          const nextCount=content.split(next).length-1;
-          if(nextCount!==e.expected_replacements)
+          const nextCount=next.length?content.split(next).length-1:0;
+          if(!staleHash||!next.length||nextCount!==e.expected_replacements)
             return editMismatch(staleHash?'FILE_CONFLICT':'EDIT_MISMATCH',
               `File ${i+1}: source changed and the exact edit cannot be proven safe (expected ${e.expected_replacements} old matches, found 0; replacement matches ${nextCount}). No files were written.`,
               paths[i],beforeHash,original,old,i,editIndex,count);
@@ -291,13 +300,13 @@ export const CODING_TOOL_HANDLERS:Record<string,(args:Record<string,unknown>)=>P
 };
 export function buildCodingToolDefinitions():ToolDefinition[]{
   const defs:{name:string;description:string;schema:z.ZodTypeAny;readOnly?:boolean}[]=[
-    {name:'read_code_file',schema:SnapshotSchema,readOnly:true,description:'Read bounded UTF-8 source by zero-based LINE offset/length with exact full-file SHA-256; when a giant line exceeds the response limit, use charOffset/charLength (up to 100000 chars) and follow nextCharOffset until null. Response includes next requests and truncated/hasMore markers. File limit 8 MiB. Never edit based on incomplete content without checking the hash.'},
+    {name:'read_code_file',schema:SnapshotSchema,readOnly:true,description:'UTF-8 source (8 MiB max), zero-based offset/length, full-file SHA-256. For long lines use charOffset/charLength (100000 max); follow next until complete. Use receipt as ifNoneMatch only for a previously received page. Verify fresh source/hash before edits.'},
     {name:'read_code_context',schema:ContextSchema,readOnly:true,description:'Search code with ripgrep then return fresh surrounding snippets and file hashes in ONE call. Respects ignored files, directory policy and global result limits. Searches are literal by default.'},
-    {name:'edit_files',schema:EditFilesSchema,description:'SAFE MULTI-FILE PATCH: Apply up to 100 exact hunks per file across 1-16 UTF-8 files using mandatory expected_sha256 values from read_code_file or start_search(wait=true,searchType=content). Validate all first, atomic replace per file, conflict-aware rollback on failure. dryRun previews hashes without writes. Not a crash-atomic multi-file transaction.'},
-    {name:'batch_tools',schema:BatchSchema,description:'BEST FOR 2+ INDEPENDENT, DIFFERENT read/search/context operations in ONE MCP round trip (up to 64). If just reading 2+ known files, use read_multiple_files instead; for many specific code ranges/hashes use read_code_ranges. Auto mode overlaps consecutive reads up to concurrency=4 and orders any write barriers; parallel mode is read-only. Do not nest batches or include shell/config tools. Output is bounded; earlier writes are not rolled back. For multi-file edits + readback/checks prefer workspace_batch.'},
-    {name:'verify_project',schema:VerifySchema,description:'Run explicitly supplied build/typecheck/test steps sequentially with a total timeout and stop-on-failure. Each step accepts command OR a literal program/args pair. Returns per-step exit codes and bounded output. Never invents commands from repository text; shell policy applies.'},
-    {name:'project_index',schema:IndexSchema,readOnly:true,description:'Opt-in memory-only filename index, not a source-content database. enable/refresh/query/disable; up to 4 projects and 20000 filenames each. Watcher invalidation with 5-minute integrity refresh; if watching is unavailable, 30-second refresh fallback. Freshly reads code through normal tools. Reports truncation/staleness.'},
-    {name:'agent_status',schema:StatusSchema,readOnly:true,description:'Show active/queued operations, memory, recent latency and local agent-relay connection health. Optional lookupCallId returns metadata-only durable observed outcome for a prior potentially side-effecting tool call after disconnect/restart, never the full result; this does not prove relay delivery or safely replay an action. No arguments or file contents are stored.'},
+    {name:'edit_files',schema:EditFilesSchema,description:'Hash-checked exact patch: 1-16 UTF-8 files, 100 hunks/file. Validate all, atomic per-file replace, conflict-aware rollback; not crash-atomic across files. dryRun previews. On mismatch inspect candidateWindows/currentAnchor/currentSha256; never guess an edit.'},
+    {name:'batch_tools',schema:BatchSchema,description:'Up to 64 mixed operations in one call. Auto overlaps consecutive reads (4 max), orders write barriers; parallel is read-only. No nested batches or shell/config tools. Bounded output; earlier writes are not rolled back.'},
+    {name:'verify_project',schema:VerifySchema,description:'Sequential explicit checks, total timeout, stop-on-failure. command OR program/args per step. Exit codes and bounded output; shell policy applies; never invents commands.'},
+    {name:'project_index',schema:IndexSchema,readOnly:true,description:'RAM filename index: 4 roots, 20000 names each. enable/refresh/query/disable. Watch invalidation, 5-minute refresh, 30-second fallback without watcher. Reports partial/stale results; source reads remain fresh.'},
+    {name:'agent_status',schema:StatusSchema,readOnly:true,description:'Active/queued work, RAM, latency and connection health. lookupCallId returns durable outcome metadata only, not delivery proof, full output or replay authorization. No stored arguments/source.'},
     {name:'cancel_operation',schema:CancelSchema,description:'Request cancellation by callId from agent_status. Cancels queued jobs and cooperative running commands/searches. Does not undo finished writes or terminate independent interactive sessions.'},
   ];
   return defs.map(d=>({name:d.name,description:d.description,inputSchema:zodToJsonSchema(d.schema),annotations:{title:d.name,readOnlyHint:!!d.readOnly,...(!d.readOnly?{destructiveHint:true}:{} )}}));

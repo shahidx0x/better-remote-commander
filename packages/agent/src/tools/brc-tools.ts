@@ -370,6 +370,10 @@ export async function runCommandCore(
         httpStatus=Number(http[1]);commandErrorCode='HTTP_REQUEST_FAILED';commandFailureKind='HTTP_STATUS';
         cause='The remote HTTP endpoint returned status '+httpStatus+'.';
         suggestion='Inspect stderr and verify the endpoint/ref for 404, or authentication/rate limits for 401/403/429. The request failed; do not replay the unchanged command automatically.';
+      } else if(/failed to connect to the docker API|cannot connect to the Docker daemon|error during connect:.*(?:docker|daemon|npipe)|dockerDesktopLinuxEngine.*(?:cannot find|not found)/i.test(combined)) {
+        commandFailureKind='DOCKER_DAEMON_UNAVAILABLE';
+        cause='The Docker client could not reach its configured engine.';
+        suggestion='Start or repair Docker Desktop/Engine if authorized, confirm the active Docker context and run docker info once it is ready. This is an external dependency failure; the command really failed. No automatic startup or retry.';
       } else if(/not a git repository/i.test(combined)) {
         commandFailureKind='GIT_NOT_REPOSITORY';
         cause='Git was executed outside a repository.';

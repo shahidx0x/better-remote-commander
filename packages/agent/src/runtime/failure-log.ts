@@ -79,10 +79,17 @@ const explanations:Record<string,string>={
 };
 export function failureReason(tool:string,code:string,diagnostic?:string):string {
   if(tool==='run_command' && code==='COMMAND_FAILED') {
+    if(diagnostic==='DOCKER_DAEMON_UNAVAILABLE')return 'Docker engine unavailable; verify Docker Desktop/Engine and active context before retrying; agent does not start it automatically';
     if(diagnostic==='MODULE_RESOLUTION')return 'runtime module resolution failed; check cwd, installed dependencies and pnpm workspace links';
     if(diagnostic==='GIT_NOT_REPOSITORY')return 'Git command used a non-repository cwd; set cwd to a valid repository';
     if(diagnostic==='EXECUTABLE_NOT_FOUND')return 'command or executable unavailable; check PATH, shell and working directory';
     if(diagnostic==='SHELL_CHAIN_SYNTAX')return 'PowerShell 5.1 cannot parse && or ||; use cmd.exe for native chains';
+  }
+  if(code==='CODE_MODE_SCRIPT_FAILED'){
+    if(diagnostic==='GUEST_MISSING_FIELD')return 'guest accessed missing or truncated result field; inspect structuredContent and result availability before access';
+    if(diagnostic==='GUEST_WRONG_TYPE')return 'guest used an incompatible result shape; inspect exact tool reply type and parallel envelope';
+    if(diagnostic==='GUEST_UNKNOWN_NAME')return 'guest referenced an undefined variable or unsupported name; inspect exact script and documented tools API';
+    if(diagnostic==='GUEST_SYNTAX')return 'guest script syntax or quoting failed; correct script before retrying';
   }
   if(explanations[code])return explanations[code];
   if(tool==='start_search')return 'search failed; inspect its structured error and recovery guidance';
@@ -102,7 +109,7 @@ type Failure={tool:string;code:string;durationMs:number;callId:string;exitCode?:
 type SafeEntry={timestamp:string;tool:string;code:string;durationMs:number;callId:string;reason:string;exitCode?:number;diagnostic?:string};
 function clean(v:string,limit=80):string {return v.replace(/[^\w.-]/g,'_').slice(0,limit);}
 // Never write command lines, stderr or arbitrary model/tool-supplied diagnostics.
-const SAFE_DIAGNOSTICS=new Set(['GIT_NOT_REPOSITORY','MODULE_RESOLUTION','EXECUTABLE_NOT_FOUND','SHELL_CHAIN_SYNTAX','NONZERO_EXIT']);
+const SAFE_DIAGNOSTICS=new Set(['GIT_NOT_REPOSITORY','MODULE_RESOLUTION','EXECUTABLE_NOT_FOUND','SHELL_CHAIN_SYNTAX','NONZERO_EXIT','DOCKER_DAEMON_UNAVAILABLE','PROJECT_MANIFEST_MISSING','TYPECHECK_ERROR','SYNTAX_ERROR','GUEST_MISSING_FIELD','GUEST_WRONG_TYPE','GUEST_UNKNOWN_NAME','GUEST_SYNTAX','GUEST_OTHER']);
 function safeDiagnostic(value:unknown):string|undefined {
   return typeof value==='string'&&SAFE_DIAGNOSTICS.has(value)?value:undefined;
 }

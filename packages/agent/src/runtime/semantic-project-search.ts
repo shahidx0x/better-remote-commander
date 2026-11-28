@@ -3,14 +3,14 @@
  * globally capped at 64 MiB by semanticCacheStore with oldest-first eviction.
  */
 import fs from 'node:fs/promises';
-import path from 'node:path';
 import {createHash} from 'node:crypto';
-import {rootPath,listProjectFiles,projectPath,sensitive,inside,slash} from './workspace.js';
+import {rootPath,listProjectFiles,projectPath,sensitive,slash} from './workspace.js';
 import {sourceCandidate} from './languages.js';
 import {readBounded,decodeCode} from './file-safety.js';
 import {checkCancelled} from '../context.js';
 import {AgentError} from './errors.js';
 import {semanticCacheStore} from './bounded-local-store.js';
+import {makeRanker,rankWithIndex,type InvertedRanker} from './semantic-ranking.js';
 
 const VERSION=1;
 const MAX_FILES=1600;
@@ -50,8 +50,13 @@ interface SemanticRecord {
   truncated:boolean;
   chunks:Chunk[];
 }
-const dirtyRoots=new Set<string>();
-let invalidateAll=false;
+const HOT_TTL=30_000;
+const HOT_RECORD_LIMIT=4*1024*1024;
+let invalidatedAfter=0;
+// One bounded warm record; never duplicate its source text in the ranker.
+let hot:{record:SemanticRecord;ranker:InvertedRanker|null;loadedAt:number;bytes:number}|undefined;
+let hotHits=0;
+let diskLoads=0;
 
 function keyFor(root:string){
   return createHash('sha256').update(process.platform==='win32'?root.toLowerCase():root).digest('hex');
@@ -125,6 +130,7 @@ async function fitRecord(record:SemanticRecord):Promise<SemanticRecord>{
   return record;
 }
 async function build(rawRoot:string):Promise<SemanticRecord>{
+  const startedAt=Date.now();
   const root=await rootPath(rawRoot);
   const listing=await listProjectFiles(root,MAX_FILES,{fresh:true});
   const chunks:Chunk[]=[];
@@ -133,9 +139,9 @@ async function build(rawRoot:string):Promise<SemanticRecord>{
     checkCancelled();
     if(chunks.length>=MAX_CHUNKS||sourceBytes>=MAX_SOURCE_BYTES){truncated=true;break;}
     if(sensitive(relative)||!sourceCandidate(relative))continue;
-    const file=await projectPath(root,relative);
+    let file:string;
     let stat:import('node:fs').Stats;
-    try{stat=await fs.stat(file);}catch{continue;}
+    try{file=await projectPath(root,relative);stat=await fs.stat(file);}catch{checkCancelled();truncated=true;continue;}
     if(!stat.isFile()||stat.size===0||stat.size>MAX_FILE_BYTES)continue;
     let data:Buffer;
     try{data=await readBounded(file,MAX_FILE_BYTES);}catch{continue;}
@@ -158,20 +164,33 @@ async function build(rawRoot:string):Promise<SemanticRecord>{
     }
   }
   const now=Date.now();
-  return fitRecord({version:VERSION,root,builtAt:now,accessedAt:now,files,sourceBytes,truncated,chunks});
+  return fitRecord({version:VERSION,root,builtAt:startedAt,accessedAt:now,files,sourceBytes,truncated,chunks});
 }
-async function load(rawRoot:string,refresh=false):Promise<{record:SemanticRecord;rebuilt:boolean}>{
-  const root=await rootPath(rawRoot),id=keyFor(root);
-  let record=refresh||dirtyRoots.has(root)?null:await semanticCacheStore.get<SemanticRecord>('project',id);
-  const valid=record?.version===VERSION&&record.root===root&&Array.isArray(record.chunks);
-  if(!valid||Date.now()-(record?.builtAt??0)>FRESH_MS){
+async function load(rawRoot:string,refresh=false):Promise<{record:SemanticRecord;rebuilt:boolean;ranker:InvertedRanker|null;ramHit:boolean}>{
+  const root=await rootPath(rawRoot),id=keyFor(root),now=Date.now();
+  if(hot&&(now-hot.loadedAt>HOT_TTL||hot.record.builtAt<=invalidatedAfter))hot=undefined;
+  if(!refresh&&hot&&hot.record.root===root&&now-hot.record.builtAt<=FRESH_MS){
+    hotHits++;return {record:hot.record,rebuilt:false,ranker:hot.ranker,ramHit:true};
+  }
+  if(refresh&&hot?.record.root===root)hot=undefined;
+  let record=refresh?null:await semanticCacheStore.get<SemanticRecord>('project',id);
+  if(record)diskLoads++;
+  const valid=record?.version===VERSION&&record.root===root&&Array.isArray(record.chunks)&&record.builtAt>invalidatedAfter&&now-record.builtAt<=FRESH_MS;
+  let rebuilt=false;
+  if(!valid){
     record=await build(root);
     await semanticCacheStore.put('project',id,record);
-    dirtyRoots.delete(root);
-    return {record,rebuilt:true};
+    rebuilt=true;
   }
-  record!.accessedAt=Date.now();
-  return {record:record!,rebuilt:false};
+  const value=record!;
+  value.accessedAt=Date.now();
+  let ranker:InvertedRanker|null=null;
+  const bytes=Buffer.byteLength(JSON.stringify(value),'utf8');
+  if(bytes<=HOT_RECORD_LIMIT&&value.builtAt>invalidatedAfter){
+    ranker=makeRanker(value.chunks,tokens);
+    hot={record:value,ranker,loadedAt:Date.now(),bytes};
+  }
+  return {record:value,rebuilt,ranker,ramHit:false};
 }
 
 export async function semanticProjectSearch(args:{
@@ -183,52 +202,59 @@ export async function semanticProjectSearch(args:{
   const offset=Math.max(0,Math.min(MAX_CHUNKS-1,Math.trunc(args.offset??0)));
   const previewChars=Math.max(80,Math.min(MAX_PREVIEW,Math.trunc(args.preview_chars??500)));
   const includePreview=args.include_preview!==false;
-  const {record,rebuilt}=await load(args.path,args.refresh===true);
+  const {record,rebuilt,ranker,ramHit}=await load(args.path,args.refresh===true);
   const query=tokens(args.query,32);
-  const all=record.chunks.map(chunk=>({chunk,score:scoreChunk(chunk,query,args.query)}))
+  const all=ranker?rankWithIndex(ranker,record.chunks,query,args.query):record.chunks.map(chunk=>({chunk,score:scoreChunk(chunk,query,args.query)}))
     .filter(x=>x.score>0)
     .sort((a,b)=>b.score-a.score||a.chunk.path.localeCompare(b.chunk.path)||a.chunk.lineStart-b.chunk.lineStart);
   const totalMatches=all.length;
   const page=all.slice(offset,offset+limit);
-  const ranked=page.map(({chunk,score})=>({
-      path:chunk.path,lineStart:chunk.lineStart,lineEnd:chunk.lineEnd,
+  const ranked=[];
+  const authorized=new Map<string,boolean>();
+  for(const {chunk,score} of page){
+    checkCancelled();
+    let allowed=authorized.get(chunk.path);
+    if(allowed===undefined){
+      try{allowed=!sensitive(chunk.path)&&(await fs.stat(await projectPath(record.root,chunk.path))).isFile();}
+      catch{checkCancelled();allowed=false;}
+      authorized.set(chunk.path,allowed);
+    }
+    if(!allowed)continue;
+    ranked.push({path:chunk.path,lineStart:chunk.lineStart,lineEnd:chunk.lineEnd,
       score:Math.round(score*100)/100,symbols:chunk.symbols.slice(0,12),
-      ...(includePreview?{preview:chunk.preview.length<=previewChars?chunk.preview:chunk.preview.slice(0,previewChars)+'\n…'}:{}),
-    }));
-  const nextOffset=offset+ranked.length;
+      ...(includePreview?{preview:chunk.preview.length<=previewChars?chunk.preview:chunk.preview.slice(0,previewChars)+'\n…'}:{})});
+  }
+  const nextOffset=offset+page.length;
   const hasMore=nextOffset<totalMatches;
   return {
     root:record.root,query:args.query,results:ranked,
     page:{offset,limit,returned:ranked.length,totalMatches,nextOffset:hasMore?nextOffset:null,hasMore,
-      previewChars,includePreview},
+      previewChars,includePreview,unavailable:page.length-ranked.length},
     continuation:hasMore?{
       stayInCodeMode:true,directFallbackRecommended:false,
       next:{path:record.root,query:args.query,offset:nextOffset,limit,preview_chars:previewChars,include_preview:includePreview},
       note:'Fetch the next semantic page or narrow the query inside Code Mode. Large discovery output is not a reason to switch to direct fallback tools.'
     }:null,
     index:{
-      rebuilt,builtAt:record.builtAt,files:record.files,chunks:record.chunks.length,
+      rebuilt,ramHit,ranking:ranker?'inverted-idf':'bounded-scan',builtAt:record.builtAt,files:record.files,chunks:record.chunks.length,
       sourceBytes:record.sourceBytes,truncated:record.truncated,persistent:true,
       cacheLimitBytes:64*1024*1024,
     },
-    note:'Local hybrid semantic search uses code symbols, path terms and lexical relevance. It is not a remote embedding service; use LSP/code_graph for compiler-grade semantics.',
+    note:'Local hybrid search uses code symbols, path terms and rarity-weighted lexical ranking when the index fits its RAM budget. Cached previews are not fresh source; use exact source reads before editing. It is not an embedding service or compiler-grade proof.',
   };
 }
-export function invalidateSemanticProject(file?:string){
-  if(!file){invalidateAll=true;return;}
-  const absolute=path.resolve(file);
-  for(const root of knownRoots)if(inside(root,absolute))dirtyRoots.add(root);
+export function invalidateSemanticProject(_file?:string){
+  // All persisted roots remain invalid until rebuilt, rather than clearing a
+  // global boolean after the first root refresh. This also handles unknown
+  // previously cached roots without an unbounded registry.
+  invalidatedAfter=Math.max(invalidatedAfter,Date.now());
+  hot=undefined;
 }
-const knownRoots=new Set<string>();
 export async function registerSemanticRoot(rawRoot:string){
-  const root=await rootPath(rawRoot);knownRoots.add(root);return root;
+  return rootPath(rawRoot);
 }
 export async function semanticSearch(args:{path:string;query:string;limit?:number;offset?:number;preview_chars?:number;include_preview?:boolean;refresh?:boolean}){
-  const root=await registerSemanticRoot(args.path);
-  const refresh=args.refresh===true||invalidateAll;
-  const result=await semanticProjectSearch({...args,path:root,refresh});
-  if(invalidateAll){invalidateAll=false;dirtyRoots.clear();}
-  return result;
+  return semanticProjectSearch(args);
 }
 export async function semanticSearchStatus(){
   const store=await semanticCacheStore.status();
@@ -241,5 +267,6 @@ export async function semanticSearchStatus(){
       bytes:r.bytes,truncated:r.value.truncated,
     })),
     freshnessMs:FRESH_MS,maxFilesPerBuild:MAX_FILES,maxChunksPerBuild:MAX_CHUNKS,
+    hotIndex:{maxRecords:1,recordLimitBytes:HOT_RECORD_LIMIT,rankerLimitEstimatedBytes:3*1024*1024,ttlMs:HOT_TTL,hits:hotHits,diskLoads,retainedRecordBytes:hot?.bytes??0,rankerEstimatedBytes:hot?.ranker?.estimatedBytes??0},
   };
 }

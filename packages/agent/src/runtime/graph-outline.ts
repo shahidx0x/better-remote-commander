@@ -7,6 +7,7 @@
  * stay available, and callers rehydrate source via read_code_ranges/read_file.
  */
 import type { CodeGraph } from './code-graph.js';
+import {taskTerms,taskMatch} from './context-reuse.js';
 
 export type GraphSnapshot = Awaited<ReturnType<CodeGraph['query']>>;
 
@@ -37,15 +38,16 @@ export function compactGraph(
   options: { maxChars?: number; focus?: string; query?: string; maxSymbolsPerFile?: number } = {},
 ): CompactGraph {
   const budget = Math.min(48000, Math.max(2000, options.maxChars ?? 12000));
-  const query = (options.query ?? '').trim().toLowerCase();
+  const query = (options.query ?? '').trim();
+  const terms=taskTerms(query);
   const focused = (options.focus ?? '').replace(/\\/g, '/').toLowerCase();
   // Compute relevance once per node, not repeatedly inside sort comparisons.
   // This matters when many files have large symbol tables.
   const ranked = graph.nodes.map(node => ({
     node,
     score: (node.file.toLowerCase() === focused ? 1000 : 0)
-      + (query && node.file.toLowerCase().includes(query) ? 60 : 0)
-      + (query ? node.symbols.reduce((n, s) => n + Number(s.qualifiedName.toLowerCase().includes(query)), 0) * 20 : 0),
+      + (query ? taskMatch(node.file,terms)*12 : 0)
+      + (query ? node.symbols.reduce((n,s)=>Math.max(n,taskMatch(s.qualifiedName,terms)),0)*8 : 0),
   })).sort((a, b) => b.score - a.score).map(v => v.node);
   const index = new Map<string, number>();
   const out: CompactGraph = {
@@ -83,7 +85,7 @@ export function compactGraph(
     if (!addWithinBudget(out.files,file)) { out.coverage.omittedFiles++; out.partial = true; continue; }
     index.set(node.file, fileId);
     const relevant = query
-      ? [...node.symbols].sort((a, b) => Number(b.qualifiedName.toLowerCase().includes(query)) - Number(a.qualifiedName.toLowerCase().includes(query)))
+      ? node.symbols.map(s=>({s,score:taskMatch(s.qualifiedName,terms)})).sort((a,b)=>b.score-a.score).map(v=>v.s)
       : node.symbols;
     const count = Math.min(options.maxSymbolsPerFile ?? 8, relevant.length);
     for (let i = 0; i < relevant.length; i++) {

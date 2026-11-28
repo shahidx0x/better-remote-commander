@@ -12,9 +12,10 @@ function relevant(text:string,budget:number,isError:boolean){
  if(text.length<=budget)return text;
  const lines=text.split(/\r?\n/),chosen:string[]=[];
  const seen=new Set<number>();
- const add=(i:number)=>{if(i>=0&&i<lines.length&&!seen.has(i)){seen.add(i);chosen.push(lines[i]);}};
+ let selectedChars=0;
+ const add=(i:number)=>{if(i>=0&&i<lines.length&&!seen.has(i)){seen.add(i);chosen.push(lines[i]);selectedChars+=lines[i].length+1;}};
  for(let i=0;i<Math.min(16,lines.length);i++)add(i);
- if(isError||ERROR.test(text))for(let i=0;i<lines.length&&chosen.join('\n').length<budget*0.75;i++)
+ if(isError||ERROR.test(text))for(let i=0;i<lines.length&&selectedChars<budget*0.75;i++)
    if(ERROR.test(lines[i])){add(i-1);add(i);add(i+1);}
  for(let i=Math.max(0,lines.length-16);i<lines.length;i++)add(i);
  let out=chosen.join('\n');if(out.length>budget)out=out.slice(0,budget);
@@ -22,17 +23,21 @@ function relevant(text:string,budget:number,isError:boolean){
 }
 export function compactStructured(meta:Record<string,unknown>|undefined,tool='',sourceBudget=DEFAULT_READ_CHARS){
  if(!meta)return undefined;
- const keep=['error','currentSha256','sha256','sourceSha256','path','mode','offset','length','totalLines',
+ const keep=['notModified','root','partial','error','currentSha256','sha256','sourceSha256','path','mode','offset','length','totalLines',
    'charOffset','charLength','startCharOffset','totalChars','nextCharOffset','sizeBytes','read','batch','truncated','moreLines',
-   'candidateLines','actualReplacements','failedFileIndex','failedEditIndex','write',
+   'candidateLines','candidateWindows','currentAnchor','anchorStartLine','diagnostic','scanIncomplete','actualReplacements','failedFileIndex','failedEditIndex','write',
    'next','recovery','rollbackSnapshotId','rollbackSnapshotIds','verificationEvidence',
    'pending','jobId','jobIds','status','exitCode','passed','failed','total','changed','results','changes'];
  const out:Record<string,unknown>={};
  for(const k of keep)if(meta[k]!==undefined)out[k]=meta[k];
+ if(meta.notModified===true){out.receipt=meta.receipt;out.note=meta.note;}
+ if(tool==='read_code_ranges'){out.files=meta.files;out.lineNumbers=meta.lineNumbers;out.note=meta.note;}
+ if(tool==='read_symbol'){out.symbol=meta.symbol;out.language=meta.language;out.provider=meta.provider;out.text=meta.text;out.note=meta.note;}
  if(tool==='read_code_file'&&typeof meta.text==='string'){
   // Source text is part of this tool's API, not expendable display metadata.
   // Keep a contiguous prefix and advance by that prefix, never an unseen tail.
   out.text=meta.text.slice(0,sourceBudget);
+  if(meta.text.length<=sourceBudget&&typeof meta.receipt==='string')out.receipt=meta.receipt;
   if(meta.text.length>sourceBudget){
    out.truncated=true;out.outputTruncated=true;
    const start=meta.mode==='characters'?meta.charOffset:meta.startCharOffset;
@@ -51,7 +56,7 @@ export function compactStructured(meta:Record<string,unknown>|undefined,tool='',
   if(chars+size>32_000){omitted.push(key);continue;}
   bounded[key]=value;chars+=size;
  }
- if(omitted.length){bounded.omittedStructuredFields=omitted;bounded.outputTruncated=true;}
+ if(omitted.length){delete bounded.receipt;bounded.omittedStructuredFields=omitted;bounded.outputTruncated=true;}
  return Object.keys(bounded).length?bounded:undefined;
 }
 export function adaptiveToolBudget(tool:string,result:ToolResult){
@@ -75,7 +80,8 @@ export function projectAdaptiveToolResult(tool:string,result:ToolResult,text:str
      ?'\n[OUTPUT TRUNCATED: contiguous prefix only. Retrieve the full local resultHandle or follow source pagination before deriving edits.]'
      :'\n[OUTPUT TRUNCATED: contiguous prefix only. Follow source pagination or request a narrower range before deriving edits.]')
    :relevant(text,b.textBudget,b.isError);
- if(!hasHandle&&!READ.test(tool))return {text:selected,structuredContent:result.structuredContent,budget:b};
+ // A complete small result must retain its documented structured fields.
+ if(!hasHandle)return {text:selected,structuredContent:result.structuredContent,budget:b};
  return {text:selected,structuredContent:compactStructured(result.structuredContent,tool),budget:b};
 }
 export function adaptiveFinalText(text:string,budget=18_000){

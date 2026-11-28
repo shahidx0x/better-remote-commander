@@ -13,6 +13,7 @@ export const resultPresentationStatus=()=>({
 });
 export function renderResultText(data:Record<string,unknown>):string{
  if(resultPresentationMode()!=='compact')return JSON.stringify(data,null,2);
+ if(data.notModified===true&&typeof data.receipt==='string')return 'NOT MODIFIED | Reuse previous receipt; omit ifNoneMatch for full context.';
  const encoded=JSON.stringify(data);
  if(encoded.length<=THRESHOLD)return JSON.stringify(data,null,2);
  const keys=Object.keys(data).slice(0,16).map(k=>k.slice(0,42));

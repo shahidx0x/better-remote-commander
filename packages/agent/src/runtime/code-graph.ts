@@ -8,6 +8,7 @@ import { sourceCandidate, languageFor } from './languages.js';
 import { AgentError } from './errors.js';
 import { checkCancelled } from '../context.js';
 import {sharedProjectManifest} from './project-manifest.js';
+import {taskTerms,taskMatch} from './context-reuse.js';
 type Import = ParsedCode['imports'][number];
 export interface GraphNode {
     file: string;
@@ -360,7 +361,7 @@ export class CodeGraph {
         const outgoing = g.edges.filter(e => e.from === rel), incoming = g.edges.filter(e => e.to === rel);
         return { root: g.root, file: absolute, sha256: node.sha256, language: node.language, provider: node.provider, imports: node.imports.map(i => { const targets = outgoing.filter(e => e.specifier === i.specifier && e.line === i.line); return { ...i, resolved: targets.length === 1 ? targets[0].to : null, candidates: targets.map(e => ({ path: e.to, confidence: e.confidence })) }; }), importers: [...new Set(incoming.map(e => e.from))].slice(0, 100), edges: [...outgoing, ...incoming].slice(0, 200), scannedFiles: g.scanned, stale: g.dirty, truncated: g.partial || incoming.length + outgoing.length > 200, unreadable: g.errors, cache: { reused: g.hits, reparsed: g.misses, durationMs: g.durationMs, persistent: false }, note: 'Syntax/path relationships and explicitly labeled namespace/module/text candidates, not compiler-resolved dependencies. Unresolved imports are not silently guessed. Graph freshness uses file metadata; read source/hash again before edits.' };
     }
-    async query(root: string, file: string | undefined, direction = 'both', depth = 1, limit = 100, maxFiles = 300, force = false) {
+    async query(root: string, file: string | undefined, direction = 'both', depth = 1, limit = 100, maxFiles = 300, force = false, taskQuery = '') {
         const g = await this.get(root, maxFiles, file, force);
         let nodes = [...g.nodes.values()], edges = g.edges;
         if (file) {
@@ -388,9 +389,17 @@ export class CodeGraph {
             nodes = nodes.filter(n => visited.has(n.file));
             edges = edges.filter(e => visited.has(e.from) && visited.has(e.to));
         }
+        // Rank the entire bounded index BEFORE taking the response window.
+        // Otherwise a relevant file beyond the first 30 entries is invisible.
+        const terms=taskTerms(taskQuery);
+        if(terms.length){
+            const focused=file?slash(path.relative(g.root,await projectPath(g.root,file))):undefined;
+            nodes=nodes.map(node=>({node,score:(node.file===focused?10000:0)+taskMatch(node.file,terms)*3+node.symbols.reduce((n,s)=>Math.max(n,taskMatch(s.qualifiedName,terms)),0)*2}))
+              .sort((a,b)=>b.score-a.score).map(row=>row.node);
+        }
         const selected = nodes.slice(0, limit), selectedPaths = new Set(selected.map(n => n.file));
         edges = edges.filter(e => selectedPaths.has(e.from) && selectedPaths.has(e.to));
-        return { root: g.root, nodes: selected.map(({ file, sha256, language, provider, symbols, truncated }) => ({ file, sha256, language, provider, symbols: symbols.slice(0, 20).map(({ name, qualifiedName, kind, line, endLine }) => ({ name, qualifiedName, kind, line, endLine })), truncated: truncated || symbols.length > 20 })), edges: edges.slice(0, 500), unresolved: g.unresolved.filter(i => selectedPaths.has(i.from)).slice(0, 100), scannedFiles: g.scanned, stale: g.dirty, truncated: g.partial || nodes.length > limit || edges.length > 500, errors: g.errors, cache: { reused: g.hits, reparsed: g.misses, durationMs: g.durationMs, metadataBytes: g.metadataBytes, persistent: false }, semantics: 'A bounded file/import candidate graph, not a runtime call graph, type system or test coverage graph.' };
+        return { root: g.root, nodes: selected.map(({ file, sha256, language, provider, symbols, truncated }) => ({ file, sha256, language, provider, symbols: (terms.length?symbols.map(s=>({s,score:taskMatch(s.qualifiedName,terms)})).sort((a,b)=>b.score-a.score).map(v=>v.s):symbols).slice(0, 20).map(({ name, qualifiedName, kind, line, endLine }) => ({ name, qualifiedName, kind, line, endLine })), truncated: truncated || symbols.length > 20 })), edges: edges.slice(0, 500), unresolved: g.unresolved.filter(i => selectedPaths.has(i.from)).slice(0, 100), scannedFiles: g.scanned, stale: g.dirty, truncated: g.partial || nodes.length > limit || edges.length > 500, errors: g.errors, cache: { reused: g.hits, reparsed: g.misses, durationMs: g.durationMs, metadataBytes: g.metadataBytes, persistent: false }, semantics: 'A bounded file/import candidate graph, not a runtime call graph, type system or test coverage graph.' };
     }
 }
 export const codeGraph = new CodeGraph();

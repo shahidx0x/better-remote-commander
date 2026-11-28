@@ -420,8 +420,9 @@ export async function callTool(name: string, args: Args): Promise<ToolResult> {
     recordToolFailure({tool:name,code,durationMs,callId:parent.id,
       ...(exitCode!==undefined?{exitCode,diagnostic:
         typeof meta?.commandFailureKind==='string' &&
-          /^(?:NONZERO_EXIT|GIT_NOT_REPOSITORY|PROJECT_MANIFEST_MISSING|TYPECHECK_ERROR|SYNTAX_ERROR|MODULE_RESOLUTION|EXECUTABLE_NOT_FOUND|SHELL_CHAIN_SYNTAX)$/.test(meta.commandFailureKind)
-          ?meta.commandFailureKind:safeCommandDiagnostic(cause)}:{})});
+          /^(?:NONZERO_EXIT|GIT_NOT_REPOSITORY|PROJECT_MANIFEST_MISSING|TYPECHECK_ERROR|SYNTAX_ERROR|MODULE_RESOLUTION|EXECUTABLE_NOT_FOUND|SHELL_CHAIN_SYNTAX|DOCKER_DAEMON_UNAVAILABLE)$/.test(meta.commandFailureKind)
+          ?meta.commandFailureKind:safeCommandDiagnostic(cause)}:{}),
+      ...(name==='code_mode'&&code==='CODE_MODE_SCRIPT_FAILED'&&typeof meta?.scriptDiagnostic==='string'?{diagnostic:meta.scriptDiagnostic}:{})});
   }
   return {...out,_meta:{...out._meta,callId:parent.id,durationMs}};
   } finally {

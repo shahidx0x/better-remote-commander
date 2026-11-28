@@ -312,7 +312,7 @@ export const TOOL_CHOICES: Record<string, ToolChoice> = {
     instead: 'For exact source code use context_pack in balanced mode or read_code_ranges/read_symbol; graph outlines are RAM-only metadata, not a persisted semantic graph.',
   },
   context_pack: {
-    use: 'Collect BOUNDED project instructions and related context in ONE call. For broad orientation start with mode=outline (compact file IDs, line ranges and edge candidates; no source snippets), then selectively expand exact source with read_code_ranges or read_symbol. Default mode=balanced includes fresh code snippets/hashes.',
+    use: 'Collect BOUNDED instructions/context in ONE call. graded=task targets and related references; outline=broad orientation, expand exact ranges/symbols as needed; balanced=default fresh snippets/hashes.',
     instead: 'For only 2+ known files use read_multiple_files; do not dump an entire repository unnecessarily.',
     caveat: 'Outline is representation compression, not model conversation compaction; graph relationships are candidates, and no extra LLM or database is involved.',
   },

@@ -164,49 +164,79 @@ export interface ResultHandleRecord {
   partial:boolean;
   text:string;
 }
-export async function putResultHandle(value:unknown,label='result'){
-  const safe=sanitize(value,0,MAX_RESULT_BYTES);
-  let text=json(safe),originalBytes=Buffer.byteLength(text,'utf8'),partial=false;
-  if(originalBytes>MAX_RESULT_BYTES){
-    text=text.slice(0,MAX_RESULT_BYTES);
-    partial=true;
+async function storeSerializedResult(serialized:string,label:string,originalBytes:number){
+  const partial=originalBytes>MAX_RESULT_BYTES;
+  let text=serialized;
+  if(partial){
+    // Cut on a UTF-8 codepoint boundary, not a UTF-16 character count.
+    const bytes=Buffer.from(serialized,'utf8');
+    let end=MAX_RESULT_BYTES;
+    while(end>0&&(bytes[end]&0xc0)===0x80)end--;
+    text=bytes.subarray(0,end).toString('utf8');
   }
-  const id=randomUUID().replaceAll('-','');
-  const record:ResultHandleRecord={version:VERSION,id,label:label.slice(0,120),createdAt:Date.now(),
-    touchedAt:Date.now(),bytes:Buffer.byteLength(text,'utf8'),originalBytes,partial,text};
+  const id=randomUUID().replaceAll('-',''),now=Date.now();
+  const record:ResultHandleRecord={version:VERSION,id,label:label.slice(0,120),createdAt:now,
+    touchedAt:now,bytes:Buffer.byteLength(text,'utf8'),originalBytes,partial,text};
   await harnessStateStore.put('result',id,record);
   return {id,label:record.label,bytes:record.bytes,originalBytes,partial,
     local:true,storageQuotaBytes:30*1024*1024};
 }
-export async function maybePutResultHandle(value:unknown,label:string,threshold=56_000){
-  const size=Buffer.byteLength(json(sanitize(value,0,MAX_RESULT_BYTES)),'utf8');
-  return size>threshold?putResultHandle(value,label):null;
+export async function putResultHandle(value:unknown,label='result'){
+  const text=json(sanitize(value,0,MAX_RESULT_BYTES));
+  return storeSerializedResult(text,label,Buffer.byteLength(text,'utf8'));
 }
-export async function readResultHandle(input:{id:string;offset?:number;length?:number;query?:string}){
+export async function maybePutResultHandle(value:unknown,label:string,threshold=56_000){
+  // Serialize/redact once; never repeat this expensive pass for retained results.
+  const text=json(sanitize(value,0,MAX_RESULT_BYTES)),size=Buffer.byteLength(text,'utf8');
+  return size>threshold?storeSerializedResult(text,label,size):null;
+}
+function boundedInt(value:number|undefined,fallback:number,min:number,max:number){
+  return Math.max(min,Math.min(max,typeof value==='number'&&Number.isFinite(value)?Math.trunc(value):fallback));
+}
+export async function readResultHandle(input:{id:string;offset?:number;length?:number;query?:string;limit?:number;contextBefore?:number;contextAfter?:number;caseSensitive?:boolean;peek?:boolean}){
   const record=await harnessStateStore.get<ResultHandleRecord>('result',input.id);
   if(!record)throw new AgentError('RESULT_HANDLE_NOT_FOUND','Local result handle was evicted or does not exist.');
-  record.touchedAt=Date.now();
-  await harnessStateStore.put('result',record.id,record);
-  const length=Math.max(200,Math.min(MAX_RESULT_READ,input.length??12_000));
-  if(input.query?.trim()){
-    const q=input.query.toLowerCase();
-    const lower=record.text.toLowerCase();
-    const hits:{offset:number;text:string}[]=[];
-    let at=0;
-    while(hits.length<MAX_RESULT_HITS){
-      const found=lower.indexOf(q,at);
-      if(found<0)break;
-      const start=Math.max(0,found-240),end=Math.min(record.text.length,found+q.length+760);
-      hits.push({offset:found,text:record.text.slice(start,end)});
-      at=found+Math.max(1,q.length);
-    }
-    return {id:record.id,label:record.label,query:input.query,hits,partial:record.partial,
-      bytes:record.bytes,originalBytes:record.originalBytes};
+  // get() already refreshes the on-disk mtime. A read must never reserialize,
+  // rewrite and prune the complete store or resurrect a concurrently dropped handle.
+  const length=boundedInt(input.length,12_000,200,MAX_RESULT_READ);
+  const offset=boundedInt(input.offset,0,0,record.text.length);
+  const base={id:record.id,label:record.label,bytes:record.bytes,originalBytes:record.originalBytes,partial:record.partial};
+  if(input.peek){
+    if(input.query?.trim())throw new AgentError('INVALID_ARGUMENT','Choose peek or search, not both.');
+    const headLength=Math.min(record.text.length,Math.ceil(length/2));
+    const tailStart=Math.max(headLength,record.text.length-Math.floor(length/2));
+    return {...base,head:record.text.slice(0,headLength),tail:record.text.slice(tailStart),
+      omittedChars:tailStart-headLength,totalChars:record.text.length,hasMore:tailStart>headLength,
+      nextOffset:headLength};
   }
-  const offset=Math.max(0,Math.min(record.text.length,input.offset??0));
+  if(input.query?.trim()){
+    if(input.query.length>512)throw new AgentError('INVALID_ARGUMENT','Result search query must be 1-512 characters.');
+    const limit=boundedInt(input.limit,MAX_RESULT_HITS,1,MAX_RESULT_HITS);
+    const before=boundedInt(input.contextBefore,240,0,4096),after=boundedInt(input.contextAfter,760,0,4096);
+    // A literal escaped regex gives indexes in the original string, even when
+    // Unicode case folding would change the length of a lowercased copy.
+    const escaped=input.query.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
+    const re=new RegExp(escaped,input.caseSensitive?'gu':'giu');
+    re.lastIndex=offset;
+    const hits:{offset:number;startOffset:number;matchLength:number;text:string;contextTruncated:boolean}[]=[];
+    let used=0,nextOffset=record.text.length,match:RegExpExecArray|null;
+    while((match=re.exec(record.text))){
+      const found=match.index;
+      if(hits.length>=limit||length-used<80){nextOffset=found;break;}
+      const wantedStart=Math.max(0,found-before),wantedEnd=Math.min(record.text.length,found+match[0].length+after);
+      // Budget the combined returned snippets; prioritize the actual hit.
+      const remaining=length-used;
+      const start=Math.max(wantedStart,found-Math.max(0,remaining-match[0].length));
+      const end=Math.min(wantedEnd,start+remaining);
+      const text=record.text.slice(start,end);
+      hits.push({offset:found,startOffset:start,matchLength:match[0].length,text,contextTruncated:start>wantedStart||end<wantedEnd});
+      used+=text.length;
+    }
+    return {...base,query:input.query,offset,nextOffset,hasMore:nextOffset<record.text.length,hits,
+      returnedChars:used,totalChars:record.text.length};
+  }
   const text=record.text.slice(offset,offset+length),nextOffset=offset+text.length;
-  return {id:record.id,label:record.label,offset,nextOffset,hasMore:nextOffset<record.text.length,
-    text,bytes:record.bytes,originalBytes:record.originalBytes,partial:record.partial};
+  return {...base,offset,nextOffset,hasMore:nextOffset<record.text.length,text};
 }
 export async function dropResultHandle(id:string){
   await harnessStateStore.remove('result',id);return {id,removed:true};
@@ -323,7 +353,7 @@ export async function roundTripAcceleratorStatus(){
   return {
     store,
     projectSessions:{max:MAX_PROJECT_SESSIONS,recent:sessions.map(x=>({id:x.value.id,name:x.value.name,root:x.value.root??null,updatedAt:x.value.updatedAt}))},
-    resultHandles:{maxRecordBytes:MAX_RESULT_BYTES,recent:results.map(x=>({id:x.value.id,label:x.value.label,bytes:x.value.bytes,partial:x.value.partial,touchedAt:x.value.touchedAt}))},
+    resultHandles:{maxRecordBytes:MAX_RESULT_BYTES,recent:results.map(x=>({id:x.value.id,label:x.value.label,bytes:x.value.bytes,partial:x.value.partial,touchedAt:x.mtimeMs}))},
     reusableSessions:{max:MAX_ALIASES,recent:aliases.map(x=>({kind:x.value.kind,name:x.value.name,updatedAt:x.value.updatedAt}))},
     fibers:{max:MAX_FIBERS,maxSteps:MAX_FIBER_STEPS,recent:fibers.map(x=>({id:x.value.id,name:x.value.name,status:x.value.status,completedSteps:x.value.completedSteps,steps:x.value.steps.length}))},
   };
