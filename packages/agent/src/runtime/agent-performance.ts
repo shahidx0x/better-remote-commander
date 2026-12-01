@@ -1,5 +1,5 @@
 /** Fixed-size process-local timings. No paths, commands, source, or guest data. */
-type Phase='durableLookup'|'durableFinish'|'recoveryCheckpoint'|'preflightRead'|'preflightFull'|'nativeToolExecution'|'resultProjection'|'workerFirstMessage'|'rangeSourceRead';
+type Phase='mutationReceiptBegin'|'mutationReceiptSettle'|'verificationEvidence'|'mutationChain'|'mutationChainLink'|'durableLookup'|'durableFinish'|'recoveryCheckpoint'|'preflightRead'|'preflightFull'|'nativeToolExecution'|'resultProjection'|'workerFirstMessage'|'rangeSourceRead';
 type Metric={count:number;thrown:number;totalMs:number;maxMs:number};
 const metrics=new Map<Phase,Metric>();
 const LATENCY_BUCKETS=[1,2,5,10,20,50,100,200,500,1000,2000,5000,10000,30000,60000,120000];

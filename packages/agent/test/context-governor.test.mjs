@@ -35,7 +35,8 @@ after(async()=>{clearContextPreviews();clearCodeCache();codeGraph.clear();projec
 test('defaults, explicit larger pages and scripts have separate budgets',()=>{
  for(const [tool,n]of Object.entries({write_file:1500,agent_status:2000,run_command:4000,start_search:5000,read_code_file:6000,read_multiple_files:16000,code_mode:20000}))assert.equal(modelContextBudget(tool),n);
  const a={source:'return '+JSON.stringify('x'.repeat(45000))+';',max_calls:48};assert.strictEqual(governedInputArgs('code_mode',a),a);
- assert.deepEqual(governedInputArgs('read_code_file',{path:'fixture'}),{path:'fixture',maxChars:4000});
+ assert.deepEqual(governedInputArgs('read_code_file',{path:'fixture'}),{path:'fixture'});
+ process.env.BRC_SMALL_READ_PAGES='1';try{assert.deepEqual(governedInputArgs('read_code_file',{path:'fixture'}),{path:'fixture',maxChars:4000});}finally{delete process.env.BRC_SMALL_READ_PAGES;}
  const explicit={path:'fixture',maxChars:50000};assert.strictEqual(governedInputArgs('read_code_file',explicit),explicit);assert.ok(modelContextBudget('read_code_file',explicit)>6000);
  process.env.BRC_CONTEXT_MAX_BYTES='3000';try{assert.equal(modelContextBudget('code_mode',{report:'full'}),3000);}finally{delete process.env.BRC_CONTEXT_MAX_BYTES;}
  process.env.BRC_CONTEXT_BUDGET='0';try{const large=result({text:'x'.repeat(25000)});assert.deepEqual(project('read_file',large),large);}finally{delete process.env.BRC_CONTEXT_BUDGET;}
@@ -44,7 +45,8 @@ test('combined UTF-8 budget preserves exact contiguous UTF-16 source cursor and 
  clearContextPreviews();
  const text='🙂'.repeat(10000),digest=sha(text),receipt='b'.repeat(64);
  const original={content:[{type:'text',text:'duplicate preview '+text}],structuredContent:{path:path.join(root,'large.ts'),mode:'characters',charOffset:500,charLength:text.length,totalChars:500+text.length+1000,sha256:digest,receipt,text,truncated:true,nextCharOffset:500+text.length,next:{tool:'read_code_file',args:{path:path.join(root,'large.ts'),charOffset:500+text.length,charLength:12000}}}};
- const compact=project('read_code_file',original),m=compact.structuredContent;
+ assert.deepEqual(project('read_code_file',original),original,'native pages must not be silently shrunk');
+ process.env.BRC_SMALL_READ_PAGES='1';const compact=project('read_code_file',original),m=compact.structuredContent;delete process.env.BRC_SMALL_READ_PAGES;
  assert.ok(bytes(compact)<=6000,bytes(compact));assert.equal(m.sha256,digest);assert.ok(m.text.length>0&&m.text.length<text.length);
  assert.equal(m.text,text.slice(0,m.text.length));assert.equal(m.nextCharOffset,500+m.text.length);assert.equal(m.next.args.charOffset,500+m.text.length);assert.equal(m.charLength,m.text.length);assert.equal(m.receipt,undefined);assert.equal(m.text.length%2,0);
  const saved=await readResultHandle({id:m.contextBudget.previewId,offset:0,length:1000});assert.equal(saved.volatile,true);assert.ok(saved.hasMore);

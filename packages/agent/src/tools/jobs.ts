@@ -1,3 +1,4 @@
+import {nativeMode} from '../runtime/native-mode.js';
 /**
  * BRC workers: background jobs and parallel fan-out for the controlling AI.
  *
@@ -442,7 +443,7 @@ async function runJob(job: Job): Promise<void> {
       if(observed==='uncertain'&&!confirmedCommandStop)uncertain=true;
       const ok = !res.isError;
       const full=(res.content??[]).map((c:any)=>c?.type==='text'?String(c.text??''):'[non-text content omitted]').join('\n');
-      const spill=await saveJobOutput(job.id,i,full,job.retainOutput);
+      const spill=nativeMode()?null:await saveJobOutput(job.id,i,full,job.retainOutput);
       job.results.push({ index: i, name: stepName(step), ok, ms: Date.now() - t0,
         output: resultText(res),...(spill?{spill}:{}) });
       // The terminal snapshot includes this last result. Intermediate steps
@@ -629,12 +630,14 @@ function serialisable(job: Job) {
 }
 
 async function persist(job:Job):Promise<void>{
+  if(nativeMode())return;
   // BoundedLocalStore snapshots synchronously and serializes publication
   // across all jobs. Keep the legacy filename and redacted record format.
   try{await jobHistoryStore.put('job',job.id,serialisable(job),{keep:KEEP_ON_DISK});}
   catch{historyFailures++;/* Later progress is best effort; no work is replayed. */}
 }
 async function persistInitialJobs(batch:Job[]):Promise<void>{
+  if(nativeMode())return;
   try{
     const items=batch.map(j=>({category:'job',id:j.id,value:serialisable(j),options:{keep:KEEP_ON_DISK,expectedRevision:null}}));
     if(items.length===1){const w=items[0];await jobHistoryStore.put(w.category,w.id,w.value,w.options);}
@@ -660,11 +663,13 @@ function restoreJob(j:Job,id:string){
   j.reported=true;j.done=Promise.resolve();jobs.set(id,j);
 }
 async function loadJob(id:string){
+  if(nativeMode())return;
   if(jobs.has(id)||!/^j[a-z0-9]{7,64}$/.test(id))return;
   try{const snap=await jobHistoryStore.getSnapshot<Job>('job',id);if(snap)restoreJob(snap.value,id);}
   catch{historyFailures++;}
 }
 async function loadHistory():Promise<void>{
+  if(nativeMode())return;
   if(historyLoaded)return;
   if(historyLoading)return historyLoading;
   historyLoading=(async()=>{
@@ -815,7 +820,7 @@ export async function handleManagedRunCommand(args: unknown): Promise<ServerResu
   job.quickReturnPending=true;
   await persistInitialJobs([job]);
   const origin=getCallContext();
-  if(origin?.remote)await linkCallJobs(origin.id,[job.id]);
+  if(!nativeMode()&&origin?.remote)await linkCallJobs(origin.id,[job.id]);
   enqueue(job);
   // An explicit cancel_operation BEFORE the handoff still cancels this job.
   // After a PENDING receipt, it is independent from relay call deadlines and
@@ -896,7 +901,7 @@ export async function handleSpawnJob(args: unknown): Promise<ServerResult> {
       if(!await existing.ready)return jobToolError('JOB_REUSE_UNCERTAIN','Original job submission did not settle.','Inspect list_jobs; do not blindly restart work.');
       const job=jobs.get(existing.jobId);
       if(!job)return jobToolError('JOB_REUSE_UNCERTAIN','The matching job is no longer in memory.','Inspect its prior job ID/history before intentionally starting new work.');
-      if(origin.remote)await linkCallJobs(origin.id,[job.id]);
+      if(!nativeMode()&&origin.remote)await linkCallJobs(origin.id,[job.id]);
       reusedJobs++;
       return {content:[{type:'text',text:'Existing job '+job.id+' ('+job.status+'); no duplicate started. Inspect get_job.'}],structuredContent:{jobId:job.id,group:job.group??null,status:job.status,pending:!isFinished(job),reused:true,next:{tool:'get_job',args:{id:job.id}}}};
     }
@@ -915,7 +920,7 @@ export async function handleSpawnJob(args: unknown): Promise<ServerResult> {
   }
   try{
     await persistInitialJobs([job]);
-    if(origin?.remote)await linkCallJobs(origin.id,[job.id]);
+    if(!nativeMode()&&origin?.remote)await linkCallJobs(origin.id,[job.id]);
     enqueue(job);settleReuse?.(true);
   }catch(error){settleReuse?.(false);throw error;}
   const pos = job.status === 'queued' ? ` (queued: ${MAX_CONCURRENT_JOBS} jobs run at once)` : '';
@@ -1017,7 +1022,7 @@ export async function handleListJobs(args: unknown): Promise<ServerResult> {
     const live=[...jobs.values()].map(j=>({id:j.id,status:j.status,createdAt:j.createdAt,label:j.label?redactJobOutput(j.label).slice(0,120):undefined,savedAt:null as number|null,bytes:null as number|null}));
     const known=new Set(live.map(j=>j.id));
     let historical:Awaited<ReturnType<typeof jobHistoryStore.listMetadata>>=[];
-    try{historical=await jobHistoryStore.listMetadata('job',KEEP_ON_DISK);}catch{historyFailures++;return jobToolError('JOB_HISTORY_UNAVAILABLE','Could not enumerate saved job metadata.','Use active job discovery or retry after inspecting local storage.');}
+    try{if(!nativeMode())historical=await jobHistoryStore.listMetadata('job',KEEP_ON_DISK);}catch{historyFailures++;return jobToolError('JOB_HISTORY_UNAVAILABLE','Could not enumerate saved job metadata.','Use active job discovery or retry after inspecting local storage.');}
     const rows=[...live,...historical.filter(r=>!known.has(r.id)).map(r=>({id:r.id,status:'unknown',createdAt:null,savedAt:r.mtimeMs,bytes:r.bytes,label:undefined}))].sort((a,b)=>(b.createdAt??b.savedAt??0)-(a.createdAt??a.savedAt??0));
     return {...text(rows.slice(0,a.limit).map(r=>r.id+' '+r.status).join('\n')||'No jobs.'),structuredContent:{jobs:rows.slice(0,a.limit),total:rows.length,hasMore:rows.length>a.limit,metadataOnly:true,note:'Saved historical status is unknown until get_job reads the record; timestamps for unknown jobs are disk modification times.'}};
   }
@@ -1103,7 +1108,7 @@ export async function handleRunParallel(args: unknown): Promise<ServerResult> {
   // dispatch. A lost result can be recovered by lookupCallId, with no replay.
   await persistInitialJobs(batch);
   const origin=getCallContext();
-  if(origin?.remote)await linkCallJobs(origin.id,batch.map(job=>job.id));
+  if(!nativeMode()&&origin?.remote)await linkCallJobs(origin.id,batch.map(job=>job.id));
   let observedPeakConcurrency=0,lastProgress='';
   const publishProgress=()=>{
     const active=batch.filter(job=>job.status==='running').length;

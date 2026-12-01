@@ -119,7 +119,7 @@ export class ToolHistory {
   get path(){return this.file;}
   /** Explicit startup: importing dispatcher during tests never writes to user home. */
   async start():Promise<void>{
-    if(this.enabled||process.env.BRC_TOOL_HISTORY==='0')return;
+    if(this.enabled||process.env.BRC_TOOL_HISTORY!=='1')return;
     const dir=path.dirname(this.file);
     await fs.mkdir(dir,{recursive:true,mode:0o700});
     const folder=await fs.lstat(dir);

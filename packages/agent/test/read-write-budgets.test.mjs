@@ -38,8 +38,8 @@ test('source character continuation starts after the returned range, including a
  const file=path.join(root,'long.ts'),prefix='// preceding source\n',body='X'.repeat(46000);
  await fs.writeFile(file,prefix+body);
  const first=await callTool('read_code_file',{path:file,offset:1,length:1});
- const a=first.structuredContent;assert.equal(a.text.length,12000);
- assert.equal(a.nextCharOffset,prefix.length+12000);assert.equal(a.sha256,hash(prefix+body));
+ const a=first.structuredContent;assert.equal(a.text.length,24000);
+ assert.equal(a.nextCharOffset,prefix.length+24000);assert.equal(a.sha256,hash(prefix+body));
  const parts=[a.text];let next=a.next;
  while(next){const r=await callTool(next.tool,next.args);parts.push(r.structuredContent.text);next=r.structuredContent.next;}
  assert.equal(parts.join(''),body);

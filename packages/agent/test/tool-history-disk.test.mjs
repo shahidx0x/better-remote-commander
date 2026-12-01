@@ -6,6 +6,7 @@ import path from 'node:path';
 import os from 'node:os';
 import {ToolHistory,MAX_HISTORY_ENTRIES,MAX_STORED_OUTPUT_BYTES,
   MAX_HISTORY_FILE_SIZE_BYTES} from '../dist/core/utils/toolHistory.js';
+process.env.BRC_TOOL_HISTORY='1';
 const scratch=mkdtempSync(path.join(realpathSync.native(os.tmpdir()),'brc-jsonl-history-'));
 const home=(id)=>path.join(scratch,id);
 after(async()=>fs.rm(scratch,{recursive:true,force:true,maxRetries:8,retryDelay:60}));

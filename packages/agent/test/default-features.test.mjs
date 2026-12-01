@@ -49,7 +49,7 @@ test('all bounded features are enabled with no environment file or flags',()=>{
  assert.equal(mutationReceiptsEnabled(),true);
  assert.equal(callOutcomesEnabled(),true);
  assert.equal(spillVerificationStatus().enabled,true);
- assert.equal(sourceObservationMode(),'auto');
+ assert.equal(sourceObservationMode(),'off');
  assert.equal(commandEnvironmentPolicy(),'isolated');
  // Job log retention is the exception: even redacted stdout can contain
  // arbitrary private data, so it still requires explicit authorization.

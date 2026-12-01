@@ -19,7 +19,7 @@ function trim(now:number){
 }
 export function sourcePageCacheGet<T extends Record<string,unknown>>(key:string):T|undefined{
  const now=Date.now();trim(now);
- if(process.env.BRC_SOURCE_PAGE_CACHE==='0'){clearSourcePageCache();return undefined;}
+ if(process.env.BRC_SOURCE_PAGE_CACHE!=='1'){if(rows.size)clearSourcePageCache();return undefined;}
  const row=rows.get(key);if(!row){misses++;return undefined;}
  rows.delete(key);rows.set(key,{...row,at:now});hits++;
  // Data-only source snapshots are small, but their nested pagination must
@@ -27,7 +27,7 @@ export function sourcePageCacheGet<T extends Record<string,unknown>>(key:string)
  return structuredClone(row.value) as T;
 }
 export function sourcePageCachePut(key:string,value:Record<string,unknown>){
- if(process.env.BRC_SOURCE_PAGE_CACHE==='0')return;
+ if(process.env.BRC_SOURCE_PAGE_CACHE!=='1')return;
  const now=Date.now();trim(now);
  // Estimate retained JS string/metadata size conservatively, not RSS.
  const size=JSON.stringify(value).length*2+512;

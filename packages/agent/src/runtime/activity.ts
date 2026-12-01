@@ -1,3 +1,4 @@
+import {nativeToolIcon} from 'brc-shared';
 /** Live-only activity diagnostics: bounded rolling text, no disk transcript. */
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -142,11 +143,11 @@ export function formatActivityEvent(event: ActivityEvent, mode: ConsoleMode, wid
         ? (event.ms / 1000).toFixed(1)+'s' : Math.round(event.ms)+'ms');
     const legacyTool = /^\s*(?:START|OK|ERROR|PENDING)\s+([a-z][a-z0-9_]*)\b/i.exec(event.message)?.[1];
     const parallel=event.tool==='run_parallel'||event.tool==='parallel_safe';
-    const label = '['+time+'] '+(parallel?'⚡ ':'')+'['+state+'] '+(event.tool??legacyTool??'operation')+duration;
+    const label = '['+time+'] '+nativeToolIcon(event.tool??legacyTool??'operation')+' '+(parallel?'⚡ ':'')+'['+state+'] '+(event.tool??legacyTool??'operation')+duration;
     if (mode === 'mymcp') {
         // A few readable lines like a tool receipt: no JSON, code or full output.
         const stamp='['+time+']';
-        const name=event.tool??legacyTool??'operation';
+        const name=nativeToolIcon(event.tool??legacyTool??'operation')+' '+(event.tool??legacyTool??'operation');
         const call=parallel?'Parallel call ':'Tool call ';
         const preview=minimalPreview(event.trace);
         const id='#'+(event.id?.slice(0,8)??'unknown');

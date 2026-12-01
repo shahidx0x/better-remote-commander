@@ -12,8 +12,8 @@ export async function lockKey(p: string): Promise<string> {
   canonical = path.normalize(canonical);
   return process.platform === 'win32' ? canonical.toLowerCase() : canonical;
 }
-export async function withFileLocks<T>(paths: string[], fn: () => Promise<T>): Promise<T> {
-  const keys = [...new Set(await Promise.all(paths.map(lockKey)))].sort();
+export async function withFileLocks<T>(paths: string[], fn: () => Promise<T>, canonicalPaths=false): Promise<T> {
+  const keys = [...new Set(canonicalPaths?paths.map(p=>process.platform==='win32'?path.normalize(p).toLowerCase():path.normalize(p)):await Promise.all(paths.map(lockKey)))].sort();
   const releases: (() => void)[] = [];
   try {
     for (const key of keys) {
@@ -29,8 +29,8 @@ export async function withFileLocks<T>(paths: string[], fn: () => Promise<T>): P
     return await fn();
   } finally { for (const release of releases.reverse()) release(); }
 }
-export async function readBounded(file: string, max = 8 * 1024 * 1024): Promise<Buffer> {
-  checkCancelled();
+export async function readBounded(file: string, max = 8 * 1024 * 1024, allowCancelled=false): Promise<Buffer> {
+  if(!allowCancelled)checkCancelled();
   const fd = await fs.open(file, 'r');
   let release:(()=>void)|undefined;
   try {
@@ -42,7 +42,7 @@ export async function readBounded(file: string, max = 8 * 1024 * 1024): Promise<
     release=reserveSourceBuffer(size);
     const buffer = Buffer.alloc(size);
     let n = 0;
-    while (n < buffer.length) { checkCancelled(); const r = await fd.read(buffer, n, buffer.length - n, n); if (!r.bytesRead) break; n += r.bytesRead; }
+    while (n < buffer.length) { if(!allowCancelled)checkCancelled(); const r = await fd.read(buffer, n, buffer.length - n, n); if (!r.bytesRead) break; n += r.bytesRead; }
     if (n > stat.size || n > max) throw new AgentError('FILE_CHANGED', 'File grew while reading. Read again.', true);
     return buffer.subarray(0,n);
   } finally { try{await fd.close();}finally{release?.();} }
@@ -82,11 +82,35 @@ export async function hashFileBounded(file:string,max=8*1024*1024,allowCancelled
  finally{try{await fd?.close();}finally{release?.();}}
 }
 
+// Compare the current regular-file bytes to the existing in-memory snapshot.
+ // Use one bounded scratch buffer rather than holding a second full source copy.
+async function assertSnapshot(file:string,expected:Buffer,initial:import('node:fs').Stats|null,allowCancelled:boolean){
+ const conflict=()=>new AgentError('FILE_CONFLICT','File changed before commit. No replacement was made.');
+ if(!initial||initial.size!==expected.length)throw conflict();
+ let fd:Awaited<ReturnType<typeof fs.open>>|undefined,release:(()=>void)|undefined;
+ try{
+  fd=await fs.open(file,'r');
+  const identity=fileIdentity(initial),opened=await fd.stat();
+  if(!opened.isFile()||fileIdentity(opened)!==identity)throw conflict();
+  const size=Math.max(1,Math.min(HASH_CHUNK_BYTES,expected.length));
+  release=(allowCancelled?recoveryHashByteAdmission:hashByteAdmission).reserve(size+256);
+  const buf=Buffer.allocUnsafe(size);
+  for(let offset=0;offset<expected.length;){
+   if(!allowCancelled)checkCancelled();
+   const {bytesRead}=await fd.read(buf,0,Math.min(buf.length,expected.length-offset),offset);
+   if(!bytesRead||!buf.subarray(0,bytesRead).equals(expected.subarray(offset,offset+bytesRead)))throw conflict();
+   offset+=bytesRead;
+  }
+  const after=await fs.lstat(file);
+  if(after.isSymbolicLink()||fileIdentity(after)!==identity||fileIdentity(await fd.stat())!==identity)throw conflict();
+ }catch(error){if((error as NodeJS.ErrnoException)?.code==='ENOENT')throw conflict();throw error;}
+ finally{try{await fd?.close();}finally{release?.();}}
+}
 export async function assertHash(file: string, expected: string): Promise<void> {
   const actual = await hashFileBounded(file,32*1024*1024);
   if (actual !== expected.toLowerCase()) throw new AgentError('FILE_CONFLICT', 'File changed since it was read. Re-read it before editing.');
 }
-export async function atomicWrite(file: string, data: string | Buffer, expectedHash?: string, allowCancelled = false): Promise<void> {
+export async function atomicWrite(file: string, data: string | Buffer, expectedHash?: string | Buffer, allowCancelled = false, native=false): Promise<void> {
   if (!allowCancelled) checkCancelled();
   const scope=getCallContext()?.atomicMutationPaths;
   const assertScope=async()=>{
@@ -100,33 +124,43 @@ export async function atomicWrite(file: string, data: string | Buffer, expectedH
   if (condition) {
     // Never let an intervening external write silently reset an earlier
     // caller-supplied precondition, even when the handler re-reads the file.
-    if (expectedHash && expectedHash.toLowerCase() !== condition.sha256.toLowerCase())
+    if (expectedHash && (typeof expectedHash==='string'?expectedHash.toLowerCase():sha256(expectedHash)) !== condition.sha256.toLowerCase())
       throw new AgentError('FILE_CONFLICT', 'File changed after precondition validation. No replacement was made.');
     expectedHash = condition.sha256;
   }
   const stat = await fs.lstat(file).catch((e: NodeJS.ErrnoException) => { if (e.code === 'ENOENT') return null; throw e; });
   if (stat && (!stat.isFile() || stat.isSymbolicLink())) throw new AgentError('UNSAFE_TARGET', 'Atomic replacement requires a regular, non-symlink file.');
   const temp = path.join(path.dirname(file), `.${path.basename(file)}.brc-${randomUUID()}.tmp`);
+  // Native edits compare the exact original bytes instead of hashing them.
+  // Explicit hash/durable writes retain disk flush and streaming checks.
+  const fast=(native||Buffer.isBuffer(expectedHash))&&typeof expectedHash!=='string'&&process.env.BRC_DURABLE_CODING!=='1'&&process.env.BRC_SYNC_FILE_WRITES!=='1';
+  const checkTarget=async()=>{
+    if(typeof expectedHash==='string'){
+      if(await hashFileBounded(file,allowCancelled?Number.MAX_SAFE_INTEGER:32*1024*1024,allowCancelled)!==expectedHash.toLowerCase())throw new AgentError('FILE_CONFLICT','File changed before commit. No replacement was made.');
+    }else if(Buffer.isBuffer(expectedHash)){
+      await assertSnapshot(file,expectedHash,stat,allowCancelled);
+    }else if(native){
+      const current=await fs.lstat(file).catch(e=>{if(e?.code==='ENOENT')return null;throw e;});
+      if((!stat)!==(!current)||(stat&&current&&(!current.isFile()||current.isSymbolicLink()||fileIdentity(stat)!==fileIdentity(current))))throw new AgentError('FILE_CONFLICT','Write target changed before commit.');
+    }
+  };
+  let published=false;
   try {
     const fd = await fs.open(temp, 'wx', stat ? stat.mode & 0o777 : 0o600);
-    try { await fd.writeFile(data); await fd.sync(); } finally { await fd.close(); }
-    if (expectedHash) {
-      // Rollback ignores cancellation but never overwrites an externally modified file.
-      const actual=await hashFileBounded(file,allowCancelled?Number.MAX_SAFE_INTEGER:32*1024*1024,allowCancelled);
-      if (actual !== expectedHash.toLowerCase()) throw new AgentError('FILE_CONFLICT', 'File changed before commit. No replacement was made.');
-    }
+    try { await fd.writeFile(data); if(!fast)await fd.sync(); } finally { await fd.close(); }
+    await checkTarget();
     if (!allowCancelled) checkCancelled();
     for (let attempt = 0; ; attempt++) {
       await assertScope();
-      try { await fs.rename(temp, file); break; }
+      try { await fs.rename(temp, file); published=true; break; }
       catch (err) {
         if (attempt >= 4 || !['EPERM','EACCES','EBUSY'].includes((err as NodeJS.ErrnoException).code ?? '')) throw err;
         await new Promise(r => setTimeout(r, 25 * (attempt + 1)));
         if (!allowCancelled) checkCancelled();
-        if (expectedHash && (await hashFileBounded(file,allowCancelled?Number.MAX_SAFE_INTEGER:32*1024*1024,allowCancelled)) !== expectedHash.toLowerCase()) throw new AgentError('FILE_CONFLICT', 'File changed while waiting for Windows to release it.');
+        await checkTarget();
       }
     }
-  } finally { await fs.unlink(temp).catch(() => {}); }
+  } finally { if(!published)await fs.unlink(temp).catch(() => {}); }
 }
 export function decodeCode(bytes: Buffer): string {
   if (bytes.includes(0)) throw new AgentError('UNSUPPORTED_ENCODING', 'Use ordinary file tools for binary or UTF-16 files. Code snapshots/patches require UTF-8.');

@@ -15,6 +15,8 @@
 
 import fs from "fs/promises";
 import { atomicWrite } from "../../../runtime/file-safety.js";
+import {nativeMode} from "../../../runtime/native-mode.js";
+import {nativeWrite} from "../../../runtime/native-file-write.js";
 import path from "path";
 import { createReadStream } from 'fs';
 import { createInterface } from 'readline';
@@ -127,7 +129,7 @@ export class TextFileHandler implements FileHandler {
         if (mode === 'append') {
             await fs.appendFile(path, content);
         } else {
-            await atomicWrite(path, content);
+            if(nativeMode())await nativeWrite(path,content);else await atomicWrite(path, content,undefined,false,true);
         }
     }
 

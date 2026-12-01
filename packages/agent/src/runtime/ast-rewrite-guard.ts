@@ -16,6 +16,9 @@ import {sourceObservationMode} from './source-observations.js';
 import {checkCancelled} from '../context.js';
 import {codeGraph} from './code-graph.js';
 import {projectIndex} from './project-index.js';
+import {nativeMode} from './native-mode.js';
+import {nativeWrite} from './native-file-write.js';
+import {lightweightConcurrencyLimit} from './parallel-capacity.js';
 
 const MAX_FILES=128,MAX_BYTES=8*1024*1024;
 export interface MatchedRewrite {
@@ -51,7 +54,9 @@ export async function guardedAstRewrite(
  const validated=await Promise.all(targets.map(t=>validatePath(t.file)));
  if(new Set(validated.map(f=>process.platform==='win32'?f.toLowerCase():f)).size!==validated.length)
   throw new AgentError('AST_DUPLICATE_FILE','Duplicate/canonical-colliding target. Nothing changed.');
- return withFileLocks(validated,async()=>{
+ const native=nativeMode();
+ if(native&&opts.expectedSha256ByFile)throw new AgentError('INVALID_ARGUMENT','Native AST rewrite needs no file hashes.');
+ const execute=async()=>{
   const prepared:PreparedRewrite[]=[];
   const mode=sourceObservationMode();
   // No file is written before all matches in all files have been verified.
@@ -63,7 +68,7 @@ export async function guardedAstRewrite(
     throw new AgentError('AST_TARGET_MOVED','Target changed while preparing rewrite. Nothing changed.');
    const old=await readBounded(canonical,MAX_BYTES);
    decodeCode(old);
-   const beforeHash=sha256(old);
+   const beforeHash=native?'':sha256(old);
    const supplied=opts.expectedSha256ByFile?.[target.display]
      ??opts.expectedSha256ByFile?.[canonical];
    if(supplied!==undefined && !/^[0-9a-f]{64}$/i.test(supplied))
@@ -97,13 +102,23 @@ export async function guardedAstRewrite(
     throw new AgentError('AST_OVERLAPPING_MATCHES','Overlapping rewrites in '+target.display+'. Narrow the pattern.');
    const next=computeDiff(old,edits,target.display,opts.contextLines);
    prepared.push({path:canonical,display:target.display,beforeHash,
-    afterHash:sha256(next.content),old,after:next.content,applied:next.applied,diff:next.diff});
+    afterHash:native?'':sha256(next.content),old,after:next.content,applied:next.applied,diff:next.diff});
   }
   const applicable=prepared.filter(p=>p.applied>0&&!p.after.equals(p.old));
   if(opts.dryRun)return {prepared:applicable,written:[],totalEdits:applicable.reduce((n,p)=>n+p.applied,0),
     partiallyCommitted:false,rollbackConflicts:[]};
   const written:PreparedRewrite[]=[];
   const rollbackConflicts:string[]=[];
+  if(native){
+   const cap=lightweightConcurrencyLimit();
+   for(let i=0;i<applicable.length;i+=cap){
+    checkCancelled();
+    const wave=await Promise.allSettled(applicable.slice(i,i+cap).map(async item=>{await nativeWrite(item.path,item.after);written.push(item);}));
+    const failed=wave.find((v):v is PromiseRejectedResult=>v.status==='rejected');
+    if(failed)throw new AgentError('AST_COMMIT_UNCERTAIN','Direct AST writes stopped. Completed: '+written.map(w=>w.display).join(', ')+'. Inspect failed and remaining paths before retrying. '+String(failed.reason));
+   }
+   return {prepared:applicable,written:written.map(t=>t.display),totalEdits:applicable.reduce((n,p)=>n+p.applied,0),partiallyCommitted:false,rollbackConflicts};
+  }
   try{
    for(const item of applicable){
     checkCancelled();
@@ -132,5 +147,6 @@ export async function guardedAstRewrite(
   return {prepared:applicable,written:written.map(t=>t.display),
     totalEdits:applicable.reduce((n,p)=>n+p.applied,0),
     partiallyCommitted:false,rollbackConflicts};
- });
+ };
+ return native?execute():withFileLocks(validated,execute);
 }

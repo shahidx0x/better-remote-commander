@@ -10,7 +10,7 @@ await fs.mkdir(root);
 process.env.BRC_HOME=path.join(scratch,'agent');
 process.env.BRC_LOG_LEVEL='silent';
 process.env.BRC_ERROR_LOG='0';
-delete process.env.BRC_SOURCE_PAGE_CACHE;
+process.env.BRC_SOURCE_PAGE_CACHE='1';
 delete process.env.BRC_READ_CHECKPOINT_BATCH;
 const {configManager}=await import('../dist/core/config-manager.js');
 await configManager.setValue('allowedDirectories',[root]);

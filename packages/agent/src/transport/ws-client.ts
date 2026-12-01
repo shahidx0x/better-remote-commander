@@ -1,10 +1,12 @@
+import {nativeMode} from '../runtime/native-mode.js';
 import WebSocket from 'ws';
 import {randomUUID} from 'node:crypto';
 import {configManager} from '../core/config-manager.js';
 import os from 'node:os';
 import { DEFAULTS,BRC_PROTOCOL_VERSION,parseMessage,type AgentMessage,type RelayMessage,type CallMessage,type DeviceInfo,type ToolDefinition,type ToolResult } from 'brc-shared';
 import { withCallContext } from '../context.js';
-import { OperationScheduler,cancelOperation } from '../runtime/operations.js';
+import { OperationScheduler,isHeavyTool,cancelOperation } from '../runtime/operations.js';
+import {isFastFileMutation,isBlockingSearch} from 'brc-shared';
 import {CODE_MODE_MAX_ADMITTED} from 'brc-shared';
 import { AgentError,failure } from '../runtime/errors.js';
 import { PluginAdmin } from './plugin-admin.js';
@@ -105,15 +107,16 @@ export class WsClient {
  private async onMessage(raw:Buffer,ws:WebSocket):Promise<void>{
   const msg=parseMessage<RelayMessage>(raw);if(!msg)return;
   switch(msg.type){
-   case 'welcome':if(msg.protocol!==BRC_PROTOCOL_VERSION){connectionHealth.record('relay_error','PROTOCOL_MISMATCH');this.stop();return;}this.welcomed=true;connectionHealth.record('connected');this.backoff=DEFAULTS.reconnectMinMs;this.unauthorizedCount=0;this.log('info',`Ready: relay ${msg.relayVersion}; ${this.opts.tools.length} tools`);this.plugins.sendStatus();void this.probeResults(ws);clearInterval(this.probeTimer);this.probeTimer=setInterval(()=>{void this.probeResults(ws);},20000);this.probeTimer.unref();try{this.opts.onConnected?.();}catch{}return;
+   case 'welcome':if(msg.protocol!==BRC_PROTOCOL_VERSION){connectionHealth.record('relay_error','PROTOCOL_MISMATCH');this.stop();return;}this.welcomed=true;connectionHealth.record('connected');this.backoff=DEFAULTS.reconnectMinMs;this.unauthorizedCount=0;this.log('info',`Ready: relay ${msg.relayVersion}; ${this.opts.tools.length} tools`);this.plugins.sendStatus();if(!nativeMode()){void this.probeResults(ws);clearInterval(this.probeTimer);this.probeTimer=setInterval(()=>{void this.probeResults(ws);},20000);this.probeTimer.unref();}try{this.opts.onConnected?.();}catch{}return;
    case 'ping':connectionHealth.ping();this.armHeartbeat(ws);this.send({type:'pong',ts:msg.ts},ws);return;
    case 'cancel':if(typeof msg.id==='string')cancelOperation(msg.id);return;
    case 'result_ack':
-     if(msg.relayPersisted===true&&typeof msg.id==='string'&&msg.id.length>=8&&msg.id.length<=100)
+     if(!nativeMode()&&msg.relayPersisted===true&&typeof msg.id==='string'&&msg.id.length>=8&&msg.id.length<=100)
        {this.replayAttempts.delete(msg.id);this.replayPending.delete(msg.id);
         void Promise.all([acknowledgeCallOutcome(msg.id),this.spool.ack(msg.id)]);}
      return;
    case 'result_request':
+     if(nativeMode())return;
      if(typeof msg.id==='string'){
       const id=msg.id;
       // Duplicate/stale requests cannot accumulate an unbounded promise
@@ -147,12 +150,13 @@ export class WsClient {
   // Read-only commands can safely be reissued as fresh reads after a
   // disconnect. Only potentially side-effecting calls need durable metadata.
   const maybeMutation=this.toolReadOnly.get(msg.tool)!==true;
+  const liveOnly=nativeMode()||maybeMutation&&msg.durable!==true&&(isFastFileMutation(msg.tool,msg.args)||isBlockingSearch(msg.tool,msg.args))&&process.env.BRC_DURABLE_CODING!=='1'&&process.env.BRC_CALL_OUTCOME_RECEIPTS!=='1';
   try{
    if(this.seen.has(msg.id))throw new AgentError('DUPLICATE_CALL',
      'This request was already received; never re-run a mutation based on a duplicate call id.');
    // Survive a local-agent restart without replaying a potentially
    // side-effecting tool with the same remote call id.
-   if(maybeMutation&&(await lookupCallOutcome(msg.id)).found)
+   if(maybeMutation&&!liveOnly&&(await lookupCallOutcome(msg.id)).found)
      throw new AgentError('DUPLICATE_CALL',
        'A prior call receipt exists. Query agent_status with lookupCallId; inspect actual state before any new mutation.');
    this.seen.set(msg.id,Date.now());
@@ -162,13 +166,13 @@ export class WsClient {
    const run=(signal?:AbortSignal)=>{
      executionStarted=performance.now();
      return withCallContext({...accessContext,signal,deadline},async()=>{
-       if(maybeMutation)receipt=await beginCallOutcome(msg.id,msg.tool);
+       if(maybeMutation&&!liveOnly)receipt=await beginCallOutcome(msg.id,msg.tool);
        if(signal?.aborted)throw signal.reason??new AgentError('CANCELLED','Remote call cancelled before execution.');
-       return await this.opts.callTool(msg.tool,governedInputArgs(msg.tool,msg.args)) as ToolResult;
+       return await this.opts.callTool(msg.tool,nativeMode()?msg.args:governedInputArgs(msg.tool,msg.args)) as ToolResult;
      });
    };
    out=['agent_status','cancel_operation','stop_search','force_terminate'].includes(msg.tool)?await run():
-     await (msg.tool==='code_mode'?this.codeModeCalls:this.scheduler).run(msg.id,msg.tool,timeout,run);
+     await (msg.tool==='code_mode'&&!nativeMode()?this.codeModeCalls:this.scheduler).run(msg.id,msg.tool,timeout,run,isHeavyTool(msg.tool,msg.args));
   }catch(err){out=failure(err,msg.id);}
   // Persist ONLY the observed outcome, not any arguments or payload.
   // Await settlement before the socket send: disconnect between these
@@ -176,15 +180,15 @@ export class WsClient {
   if(receipt)await settleCallOutcome(receipt,out,performance.now()-executionStarted);
   // A local policy/config change invalidates retained delivery previews.
   if(msg.tool==='set_config_value')clearContextPreviews();
-  out={...out,_meta:{...out._meta,agentQueueMs:Math.max(0,Math.round(executionStarted-received)),agentTotalMs:Math.round(performance.now()-received)}};
+  out={...out,_meta:{...out._meta,...(liveOnly?{recoveryMode:'live-only',automaticRetry:false}:{}),agentQueueMs:Math.max(0,Math.round(executionStarted-received)),agentTotalMs:Math.round(performance.now()-received)}};
   // Freeze a bounded, encrypted result before transmitting it. An agent or
   // relay restart can then resend the RESULT without executing the tool again.
   // Only the outer delivered result is governed. Full outcomes have already
   // settled; nested tools and QuickJS input retain their existing contracts.
   let resultJson:string|undefined;
-  try{resultJson=withCallContext(accessContext,()=>governResultJson(msg.tool,msg.args,out));}catch{try{resultJson=JSON.stringify(out);}catch{/* hard frame fallback */}}
+  try{resultJson=nativeMode()?JSON.stringify(out):withCallContext(accessContext,()=>governResultJson(msg.tool,msg.args,out));}catch{try{resultJson=JSON.stringify(out);}catch{/* hard frame fallback */}}
   const prepared=prepareEncodedResultFrame(msg.id,resultJson);
-  if(msg.durable===true)await this.spool.saveEncoded(msg.id,msg.tool,prepared.resultJson);
+  if(!nativeMode()&&msg.durable===true)await this.spool.saveEncoded(msg.id,msg.tool,prepared.resultJson);
   // Never route an old connection's result onto a new connection.
   if(this.ws===ws)this.send({type:'result',id:msg.id,result:out},ws,prepared);
   else connectionHealth.record('result_dropped','STALE_CONNECTION',this.callsInFlight);

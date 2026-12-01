@@ -226,3 +226,20 @@ test('guest return payload is bounded without failing the completed workflow',as
  assert.match(out.content[0].text,/Full final result retained in local resultHandle/);
  assert.ok(out.content[0].text.length<22000);
 });
+
+test('ordinary Code Mode is memory-only; durable checkpoints require opt-in',async()=>{
+ const {harnessStateStore}=await import('../dist/runtime/bounded-local-store.js');
+ const old=process.env.BRC_CODE_MODE_DURABLE;
+ delete process.env.BRC_CODE_MODE_DURABLE;
+ try{
+  const before=harnessStateStore.telemetry().recordWrites;
+  const live=await executeCodeMode(args('return 42;'),[],async()=>{throw new Error('unexpected tool call');});
+  assert.equal(live.structuredContent.result,42);
+  assert.equal(live.structuredContent.storage.workflowPersistent,false);
+  assert.equal(harnessStateStore.telemetry().recordWrites,before,'default workflow must not write persistent checkpoints');
+  const saved=await executeCodeMode(args('return 43;',{durable:true}),[],async()=>{throw new Error('unexpected tool call');});
+  assert.equal(saved.structuredContent.result,43);
+  assert.equal(saved.structuredContent.storage.workflowPersistent,true);
+  assert.ok(harnessStateStore.telemetry().recordWrites>before,'explicit durable workflow persists checkpoints');
+ }finally{if(old===undefined)delete process.env.BRC_CODE_MODE_DURABLE;else process.env.BRC_CODE_MODE_DURABLE=old;}
+});

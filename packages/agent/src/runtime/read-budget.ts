@@ -1,6 +1,7 @@
+import {nativeMode} from './native-mode.js';
 /** Compact text pages with contiguous source and exact line continuation. */
-export const DEFAULT_READ_CHARS=12_000;
-export const DEFAULT_BATCH_READ_CHARS=32_000;
+export const DEFAULT_READ_CHARS=64_000;
+export const DEFAULT_BATCH_READ_CHARS=128_000;
 export function boundReadText(text:string,path:string,offset:number,length:number,maxChars=DEFAULT_READ_CHARS){
   const status=/^(\[Reading (?:last )?(\d+) lines[^\n]*\])\n\n/.exec(text);
   const total=/\(total: (\d+) lines/.exec(status?.[1]??'');
@@ -16,7 +17,7 @@ export function boundReadText(text:string,path:string,offset:number,length:numbe
   const returnedLines=!status?0:cropped?(partialLine?0:shown.split('\n').length):requestedLines;
   const hasMoreLines=!!status&&(cropped||(totalLines!==undefined&&start+returnedLines<totalLines));
   const next=partialLine
-    ?start>=0?{tool:'read_code_file',args:{path,offset:start,length:1,maxChars},note:'A single line exceeds the text budget. Read this source line, then follow its nextCharOffset.'}
+    ?start>=0?(nativeMode()?{tool:'read_file',args:{path,offset:start,length:1,maxChars:128000},note:'Long line: use a larger text budget once. For lines over 128000 characters use a targeted run_command substring read.'}:{tool:'read_code_file',args:{path,offset:start,length:1,maxChars},note:'A single line exceeds the text budget. Read this source line, then follow its nextCharOffset.'})
       :{tool:'read_file',args:{path,offset,length,maxChars:Math.min(128000,maxChars*2)},note:'Tail line count is unknown. Request a larger bounded view of the same tail; do not invent absolute offsets.'}
     :hasMoreLines
       ?{tool:'read_file',args:{path,offset:start+returnedLines,length,maxChars}}

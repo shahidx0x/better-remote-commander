@@ -15,11 +15,8 @@ COPY packages/agent/src packages/agent/src
 COPY packages/agent/native packages/agent/native
 RUN pnpm --filter brc-shared build && pnpm --filter brc-agent build
 RUN pnpm --filter brc-agent --prod deploy --legacy /out
-# Code Mode is executed on the device agent, never in the relay container.
-# Verify the transpiled worker and its WASM dependency are in the image.
-RUN test -f /out/dist/runtime/code-mode-worker.js \
-    && test -f /out/dist/runtime/code-mode.js \
-    && cd /out && node --input-type=module -e "import('quickjs-emscripten').then(m => m.getQuickJS()).catch(() => process.exit(1))"
+# Fixed native agent: no workflow VM.
+RUN test -f /out/dist/dispatcher.js
 
 FROM node:24-bookworm-slim
 ENV NODE_ENV=production BRC_HOME=/home/rdp/.brc

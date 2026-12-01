@@ -28,7 +28,7 @@ after(async()=>{delete process.env.BRC_REQUIRE_SOURCE_HASH;
 
 test('default source mode safely rebases a uniquely anchored stale edit without losing unrelated changes',async()=>{
  delete process.env.BRC_REQUIRE_SOURCE_HASH;
- assert.equal(sourceObservationMode(),'auto');
+ assert.equal(sourceObservationMode(),'off');
  const f=file('safe.ts');
  const old='export const importantLabel = "before";\nexport const untouched = 1;\n';
  const changed='export const importantLabel = "before";\nexport const untouched = 2;\n';

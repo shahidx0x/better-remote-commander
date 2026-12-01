@@ -15,6 +15,8 @@ import type { PdfOperations, PdfMetadata } from './pdf/index.js';
 const loadPdf = () => import('./pdf/index.js');
 import { isBinaryFile } from 'isbinaryfile';
 import { AgentError } from '../../runtime/errors.js';
+import {lightweightConcurrencyLimit} from '../../runtime/parallel-capacity.js';
+import {nativeMode} from '../../runtime/native-mode.js';
 
 // CONSTANTS SECTION - Consolidate all timeouts and thresholds
 const FILE_OPERATION_TIMEOUTS = {
@@ -65,7 +67,7 @@ function getFileExtension(filePath: string): string {
  */
 async function getDefaultReadLength(): Promise<number> {
     const config = await configManager.getConfig();
-    return Math.min(2000, Math.max(1, Math.trunc(config.fileReadLineLimit ?? 300))); // bounded default
+    return Math.min(20000, Math.max(1, Math.trunc(config.fileReadLineLimit ?? 1000))); // bounded default
 }
 
 /**
@@ -145,32 +147,6 @@ function expandHome(filepath: string): string {
         return path.join(os.homedir(), filepath.slice(1));
     }
     return filepath;
-}
-
-/**
- * Recursively validates parent directories until it finds a valid one
- * This function handles the case where we need to create nested directories
- * and we need to check if any of the parent directories exist
- *
- * @param directoryPath The path to validate
- * @returns Promise<boolean> True if a valid parent directory was found
- */
-async function validateParentDirectories(directoryPath: string): Promise<boolean> {
-    const parentDir = path.dirname(directoryPath);
-
-    // Base case: we've reached the root or the same directory (shouldn't happen normally)
-    if (parentDir === directoryPath || parentDir === path.dirname(parentDir)) {
-        return false;
-    }
-
-    try {
-        // Check if the parent directory exists
-        await fs.realpath(parentDir);
-        return true;
-    } catch {
-        // Parent doesn't exist, recursively check its parent
-        return validateParentDirectories(parentDir);
-    }
 }
 
 /**
@@ -311,21 +287,10 @@ export async function validatePath(requestedPath: string): Promise<string> {
         // canonical target, not on a symlink that could point outside allowed directories.
         // pathForNextCheck already holds resolvedRealPath ?? absoluteOriginal from above.
 
-        // Check if path exists
-        try {
-            // fs.stat() will automatically follow symlinks, so we get existence info
-            await fs.stat(pathForNextCheck);
-            return pathForNextCheck;
-        } catch (error) {
-            // Path doesn't exist - validate parent directories
-            if (await validateParentDirectories(pathForNextCheck)) {
-                // Return the resolved path if a valid parent exists
-                // This will be used for folder creation and many other file operations
-                return pathForNextCheck;
-            }
-            // If no valid parent found, return the resolved path anyway
-            return pathForNextCheck;
-        }
+        // realpath already resolved the existing path or its deepest existing
+        // ancestor. The old stat/parent probe returned this same value in every
+        // branch. Actual open/create operations still enforce existence/type.
+        return pathForNextCheck;
     };
 
     // Execute with timeout
@@ -778,7 +743,7 @@ export async function readMultipleFiles(entries: MultiFileEntry[]): Promise<Mult
             }
     };
     // Preserve the original response order and the 3-worker I/O limit.
-    return mapWithConcurrency(entries, 3, (entry) => {
+    return mapWithConcurrency(entries, lightweightConcurrencyLimit(), (entry) => {
         const filePath = typeof entry === 'string' ? entry : entry.path;
         const range = typeof entry === 'string' ? undefined : entry;
         const key = JSON.stringify([filePath,range?.offset??null,range?.length??null]);

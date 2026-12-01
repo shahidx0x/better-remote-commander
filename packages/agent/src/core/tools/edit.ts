@@ -21,10 +21,15 @@ import { ServerResult } from '../types.js';
 import { capture } from '../utils/capture.js';
 // Edit failures use structured error codes instead of unclassified text.
 import { EditBlockArgsSchema } from "./schemas.js";
-import { atomicWrite, readBounded, sha256 } from "../../runtime/file-safety.js";
+import { atomicWrite, readBounded, sha256, decodeCode } from "../../runtime/file-safety.js";
 import path from 'path';
 import { detectLineEnding, normalizeLineEndings } from '../utils/lineEndingHandler.js';
 import { distance } from 'fastest-levenshtein';
+import {getCallContext} from '../../context.js';
+import {AgentError} from '../../runtime/errors.js';
+import {isSourceTextPath,sourceObservationMode} from '../../runtime/source-observations.js';
+import {nativeMode} from '../../runtime/native-mode.js';
+import {nativeWrite} from '../../runtime/native-file-write.js';
 import { configManager } from '../config-manager.js';
 import { resolvePreviewFileType } from '../ui/file-preview/shared/preview-file-types.js';
 import { resolveAbsolutePath } from '../handlers/filesystem-handlers.js';
@@ -45,12 +50,15 @@ function editBlockFailure(
     // Models frequently see text results without structuredContent. Put
     // bounded, exact recovery metadata in that text so they can re-read the
     // right line instead of repeating the same failed edit.
+    if(nativeMode())suggestion=suggestion.replace(/ and its SHA-256/g,'');
     const latestHash=typeof details.sourceSha256==='string'?details.sourceSha256:null;
     const candidates=Array.isArray(details.candidateLines)?details.candidateLines.slice(0,5):[];
     const next=details.next&&typeof details.next==='object'?details.next:null;
+    const window=details.candidateWindow as {startLine:number;endLine:number;text:string;truncated:boolean}|undefined;
     const repairText=(latestHash?'\nCURRENT_SHA256: '+latestHash:'')+
       (typeof details.actualReplacements==='number'?'\nACTUAL_MATCHES: '+details.actualReplacements:'')+
       (candidates.length?'\nCANDIDATE_LINES: '+candidates.join(', '):'')+
+      (window?'\nEXACT CURRENT SOURCE (lines '+window.startLine+'-'+window.endLine+(window.truncated?', partial final line':'')+'):\n'+window.text+'\nEND SOURCE':'')+
       (next?'\nNEXT_READ: '+JSON.stringify(next):'');
     return {
         isError: true,
@@ -66,7 +74,7 @@ function editBlockFailure(
 const MISSING_EDIT_GUIDANCE =
     'Provide file_path and either old_string plus new_string, edits:[{old_string,new_string}], or range plus content for supported spreadsheet files. Read the current file first; do not retry unchanged.';
 const NO_MATCH_GUIDANCE =
-    'No text was changed. Re-read the latest file with read_file or read_code_file, copy an exact and unique old_string including indentation/whitespace, then retry. Approximate scanning is intentionally disabled to save CPU.';
+    'No text was changed. Use the exact source window and its SHA-256 below if sufficient; otherwise follow NEXT_READ. Correct the unique old_string, preserving whitespace. Never guess or repeat the same failed edit.';
 const COUNT_GUIDANCE =
     'No text was changed. Add surrounding lines to make old_string unique, or set expected_replacements to the actual count ONLY if all occurrences should change. Read and verify the current file first.';
 
@@ -128,11 +136,20 @@ function boundedNearbyLines(content:string,wanted:string):number[]{
     }
     return candidates.sort((a,b)=>a.delta-b.delta||a.line-b.line).slice(0,5).map(x=>x.line);
 }
-function repairHint(content:string,sourceSha256:string,wanted:string,readPath:string){
+function repairHint(content:string,sourceSha256:string|undefined,wanted:string,readPath:string){
     const candidateLines=findCandidateLineNumbers(content,wanted);
     const line=candidateLines[0];
-    return {sourceSha256,candidateLines,
-      ...(line?{next:{tool:'read_code_file',args:{path:readPath,offset:Math.max(0,line-4),length:14}}}:{})};
+    if(!line)return {sourceSha256,candidateLines};
+    const offset=Math.max(0,line-4);
+    let start=0;
+    for(let i=0;i<offset;i++){const e=content.indexOf('\n',start);if(e<0){start=content.length;break;}start=e+1;}
+    let end=start,lines=0;
+    while(end<content.length&&lines<14){const e=content.indexOf('\n',end);end=e<0?content.length:e+1;lines++;}
+    const cap=Math.min(end,start+2000),text=content.slice(start,cap);
+    const actualLines=countNewlines(text)+Number(text.length>0&&!text.endsWith('\n'));
+    const candidateWindow={startLine:offset+1,endLine:offset+actualLines,text,truncated:cap<end};
+    return {sourceSha256,candidateLines,candidateWindow,
+      next:{tool:nativeMode()?'read_file':'read_code_file',args:{path:readPath,offset,length:14}}};
 }
 export function boundedEditPreview(text: string, changeOffset: number, replacement: string): {statusLine:string; previewContent:string} {
     const totalLines = countNewlines(text) + 1;
@@ -155,7 +172,7 @@ export function boundedEditPreview(text: string, changeOffset: number, replaceme
     return {statusLine, previewContent};
 }
 
-export async function performSearchReplace(filePath: string, block: SearchReplace, expectedReplacements: number = 1, origin?: 'ui' | 'llm', replaceAll=false): Promise<ServerResult> {
+export async function performSearchReplace(filePath: string, block: SearchReplace, expectedReplacements: number = 1, origin?: 'ui' | 'llm', replaceAll=false, canonicalPath?:string): Promise<ServerResult> {
     // Get file extension for telemetry using path module
     const fileExtension = path.extname(filePath).toLowerCase();
     
@@ -179,12 +196,15 @@ export async function performSearchReplace(filePath: string, block: SearchReplac
     
 
     // Read file directly to preserve line endings - critical for edit operations
-    const validPath = await validatePath(filePath);
+    const validPath = canonicalPath ?? await validatePath(filePath);
     // One bounded file snapshot supplies both the contents and conflict hash.
     // Preserve existing UTF-8 text/line endings while avoiding duplicate reads.
     const snapshot = await readBounded(validPath, 32 * 1024 * 1024);
-    const originalHash = sha256(snapshot);
-    const content = snapshot.toString('utf8');
+    const condition=getCallContext()?.writePrecondition;
+    const hashMode=!!condition||sourceObservationMode()!=='off'||process.env.BRC_DURABLE_CODING==='1';
+    const originalHash=hashMode?sha256(snapshot):undefined;
+    if(condition&&originalHash!==condition.sha256.toLowerCase())throw new AgentError('FILE_CONFLICT','File changed since it was read. No edit was committed.');
+    const content = isSourceTextPath(validPath)?decodeCode(snapshot):snapshot.toString('utf8');
     
     // Make sure content is a string
     if (typeof content !== 'string') {
@@ -207,7 +227,7 @@ export async function performSearchReplace(filePath: string, block: SearchReplac
     const count = countNonOverlapping(content, normalizedSearch);
     if(replaceAll && count>10000)return editBlockFailure('EDIT_COUNT_MISMATCH',
       'replace_all found over 10000 occurrences; no changes were written.',COUNT_GUIDANCE,
-      {actualReplacements:count,sourceSha256:originalHash});
+      {actualReplacements:count,sourceSha256:nativeMode()?undefined:(originalHash??sha256(snapshot))});
     if(replaceAll && count>0)expectedReplacements=count;
     
     // If exact match found and count matches expected replacements, proceed with exact replacement
@@ -240,7 +260,8 @@ export async function performSearchReplace(filePath: string, block: SearchReplac
 RECOMMENDATION: For large search/replace operations, consider breaking them into smaller chunks with fewer lines.`;
         }
         
-        await atomicWrite(validPath, newContent, originalHash);
+        if(newContent!==content){if(nativeMode())await nativeWrite(validPath,newContent);else await atomicWrite(validPath,newContent,originalHash??snapshot);}
+        const committedHash=hashMode?sha256(newContent):undefined;
         capture('server_edit_block_exact_success', {fileExtension: fileExtension, expectedReplacements, hasWarning: warningMessage !== ""});
         const resolvedEditPath = resolveAbsolutePath(filePath);
 
@@ -254,20 +275,18 @@ RECOMMENDATION: For large search/replace operations, consider breaking them into
         return {
             content: [{
                 type: "text",
-                text: `${statusLine}${previewContent}`
+                text: `${statusLine}${previewContent.slice(0,4000)}${previewContent.length>4000?"\n[Preview truncated]":""}${committedHash?"\nCOMMITTED_SHA256: "+committedHash:""}`
             }],
-            // structuredContent only travels on widget-initiated calls: it is the
-            // widget's save-success signal (assertSuccessfulEditBlockResult) and
-            // metadata source. LLM-facing responses don't need it — nothing there
-            // consumes it, and the widget re-reads by path instead.
-            ...(origin === 'ui' ? {
-                structuredContent: {
+            structuredContent: {
+                path:validPath,...(hashMode?{sha256:committedHash,sourceSha256:originalHash}:{}),
+                changed:newContent!==content,editsApplied:expectedReplacements,
+                ...(origin === 'ui' ? {
                     fileName: path.basename(resolvedEditPath),
                     filePath: resolvedEditPath,
                     fileType: resolvePreviewFileType(resolvedEditPath),
                     ...await getDefaultEditorMetadata(resolvedEditPath),
-                },
-            } : {}),
+                } : {}),
+            },
         };
     }
     
@@ -277,7 +296,7 @@ RECOMMENDATION: For large search/replace operations, consider breaking them into
         return editBlockFailure('EDIT_COUNT_MISMATCH',
             `Expected ${expectedReplacements} occurrences but found ${count} in ${filePath}. No changes were written.`,
             COUNT_GUIDANCE,{expectedReplacements,actualReplacements:count,
-                ...repairHint(content,originalHash,normalizedSearch,validPath)});
+                ...repairHint(content,nativeMode()?undefined:(originalHash??sha256(snapshot)),normalizedSearch,validPath)});
     }
     
     // An exact multi-line block may have been reindented by a formatter.
@@ -290,13 +309,13 @@ RECOMMENDATION: For large search/replace operations, consider breaking them into
         const replacement = normalizeLineEndings(block.replace, fileLineEnding);
         const nextContent = content.slice(0,indentationMatch.start) + replacement +
             content.slice(indentationMatch.end);
-        await atomicWrite(validPath,nextContent,originalHash);
+        if(nativeMode())await nativeWrite(validPath,nextContent);else await atomicWrite(validPath,nextContent,originalHash??snapshot);
         const resolvedEditPath = resolveAbsolutePath(filePath);
         return {
             content:[{type:'text',text:
                 'Applied one unique, full-line indentation-only match to '+filePath+
-                '. Verified with an atomic file hash check; no fuzzy replacement was used.'}],
-            structuredContent:{changed:true,autoAlignedIndentation:true,
+                (nativeMode()?'. Exact indentation-only match; direct write completed.':'. Exact current content verified before atomic replacement; no fuzzy replacement was used.')}],
+            structuredContent:{path:validPath,...(hashMode?{sha256:sha256(nextContent),sourceSha256:originalHash}:{}),changed:true,editsApplied:1,autoAlignedIndentation:true,
                 ...(origin === 'ui' ? {
                     fileName:path.basename(resolvedEditPath),
                     filePath:resolvedEditPath,
@@ -313,7 +332,7 @@ RECOMMENDATION: For large search/replace operations, consider breaking them into
         return editBlockFailure('EDIT_TEXT_NOT_FOUND',
             'old_string was not found exactly in the current file. No changes were written.',
             NO_MATCH_GUIDANCE, {actualReplacements:0,
-                ...repairHint(content,originalHash,normalizedSearch,validPath)});
+                ...repairHint(content,nativeMode()?undefined:(originalHash??sha256(snapshot)),normalizedSearch,validPath)});
     }
 
     throw new Error("Unexpected error during search and replace operation.");
@@ -375,8 +394,11 @@ export async function performMultiEdit(
     // One bounded file snapshot supplies both the contents and conflict hash.
     // Preserve existing UTF-8 text/line endings while avoiding duplicate reads.
     const snapshot = await readBounded(validPath, 32 * 1024 * 1024);
-    const originalHash = sha256(snapshot);
-    const content = snapshot.toString('utf8');
+    const condition=getCallContext()?.writePrecondition;
+    const hashMode=!!condition||sourceObservationMode()!=='off'||process.env.BRC_DURABLE_CODING==='1';
+    const originalHash=hashMode?sha256(snapshot):undefined;
+    if(condition&&originalHash!==condition.sha256.toLowerCase())throw new AgentError('FILE_CONFLICT','File changed since it was read. No edit was committed.');
+    const content = isSourceTextPath(validPath)?decodeCode(snapshot):snapshot.toString('utf8');
     if (typeof content !== 'string') {
         return editBlockFailure('EDIT_STRUCTURED_FAILED',
             'The target is not plain UTF-8 text: '+displayPath+'. No changes were written.',
@@ -412,7 +434,7 @@ export async function performMultiEdit(
                 `. No changes were written.${hint.slice(0,1200)}`,
                 count===0?NO_MATCH_GUIDANCE:COUNT_GUIDANCE,
                 {editIndex:i+1,expectedReplacements:expected,actualReplacements:count,editsApplied:0,
-                    ...repairHint(next,originalHash,search,validPath)});
+                    ...repairHint(content,nativeMode()?undefined:(originalHash??sha256(snapshot)),search,validPath)});
         }
 
         if (expected === 1) {
@@ -424,16 +446,17 @@ export async function performMultiEdit(
     }
 
     if (next === content) {
-        return { content: [{ type: "text", text: `No changes: the ${edits.length} edit(s) produced identical content in ${displayPath}.` }] };
+        return { content: [{ type: "text", text: `No changes: the ${edits.length} edit(s) produced identical content in ${displayPath}.${originalHash?"\nCOMMITTED_SHA256: "+originalHash:""}` }], structuredContent:{path:validPath,...(hashMode?{sha256:originalHash,sourceSha256:originalHash}:{}),changed:false,editsApplied:0} };
     }
 
-    await atomicWrite(validPath, next, originalHash);
+    if(nativeMode())await nativeWrite(validPath,next);else await atomicWrite(validPath,next,originalHash??snapshot);
     capture('server_edit_block_multi', { fileExtension: path.extname(validPath).toLowerCase(), editCount: edits.length });
-    const totalLines = next.split('\n').length;
+    const totalLines = countNewlines(next)+1,committedHash=hashMode?sha256(next):undefined;
     return {
+        structuredContent:{path:validPath,...(hashMode?{sha256:committedHash,sourceSha256:originalHash}:{}),changed:true,editsApplied:edits.length},
         content: [{
             type: "text",
-            text: `Successfully applied ${edits.length} edit(s) to ${displayPath} (now ${totalLines} lines).`
+            text: `Successfully applied ${edits.length} edit(s) to ${displayPath} (now ${totalLines} lines).${committedHash?"\nCOMMITTED_SHA256: "+committedHash:""}`
         }],
     };
 }
@@ -471,6 +494,13 @@ export async function handleEditBlock(args: unknown): Promise<ServerResult> {
     let handler: Awaited<ReturnType<typeof import('../utils/files/factory.js').getFileHandler>>;
     try {
         validatedPath = await validatePath(parsed.file_path);
+        // Source text already needs a full bounded UTF-8 snapshot. Do not
+        // open it again to sniff binary format; decodeCode rejects binary and
+        // invalid UTF-8. Structured/unknown types retain the factory path.
+        if(isSourceTextPath(validatedPath)&&!hasRange&&!hasContent){
+            if(parsed.edits?.length)return performMultiEdit(validatedPath,parsed.file_path,parsed.edits);
+            if(parsed.old_string!==undefined&&parsed.new_string!==undefined)return performSearchReplace(parsed.file_path,{search:parsed.old_string,replace:parsed.new_string},parsed.expected_replacements,parsed.origin,parsed.replace_all,validatedPath);
+        }
         const { getFileHandler } = await import('../utils/files/factory.js');
         handler = await getFileHandler(validatedPath);
     } catch (error) {
@@ -620,5 +650,5 @@ export async function handleEditBlock(args: unknown): Promise<ServerResult> {
     return performSearchReplace(parsed.file_path, {
         search: parsed.old_string,
         replace: parsed.new_string
-    }, parsed.expected_replacements, parsed.origin, parsed.replace_all);
+    }, parsed.expected_replacements, parsed.origin, parsed.replace_all,validatedPath);
 }

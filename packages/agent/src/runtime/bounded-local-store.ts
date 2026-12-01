@@ -20,6 +20,10 @@ const NAME=/^[a-z][a-z0-9-]{0,31}$/;
 const ID=/^[a-zA-Z0-9._-]{1,128}$/;
 const OWNED_RECORD=/^[a-z][a-z0-9-]{0,31}--[a-zA-Z0-9._-]{1,128}\.json$/;
 const MAX_SCAN=4096;
+// Recover legacy harness directories that grew past the old scan ceiling.
+// New workflow history is count-bounded below; do not expand other stores.
+const HARNESS_SCAN=8192,HARNESS_RECORD_LIMIT=6000,HARNESS_ACCOUNT_BYTES=6*1024*1024;
+const HARNESS_HISTORY_KEEP=256,HARNESS_TRIM_WORK=64;
 type LegacyFamily='call-outcomes'|'mutation-receipts'|'job-output'|'result-spool'|'terminal-journal'|'task-checkpoints'|'worker-plan-checkpoints'|'append-receipts';
 const CHECKPOINT_ID=/^[0-9a-f]{8}-[0-9a-f-]{27,50}$/i;
 const PLAN_ID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -36,7 +40,7 @@ export function processMayBeAlive(pid:unknown){
 }
 const ACCOUNT_ENTRIES=1024,ACCOUNT_BYTES=768*1024,RECONCILE_MS=30_000,MAX_DIRTY=64;
 let accountBudget=ACCOUNT_BYTES,pressureSampleAt=0;
-function accountingBudget(){const now=Date.now();if(now-pressureSampleAt>=1000){pressureSampleAt=now;const free=os.freemem();accountBudget=free<768*1024*1024?0:free<1536*1024*1024?ACCOUNT_BYTES/2:ACCOUNT_BYTES;}return accountBudget;}
+function accountingBudget(max=ACCOUNT_BYTES){const now=Date.now();if(now-pressureSampleAt>=1000){pressureSampleAt=now;const free=os.freemem();accountBudget=free<768*1024*1024?0:free<1536*1024*1024?ACCOUNT_BYTES/2:ACCOUNT_BYTES;}return max*accountBudget/ACCOUNT_BYTES;}
 const GENERATION='.brc-generation';
 const directoryStamp=(st:Stats)=>[st.dev,st.ino,st.birthtimeMs,st.mtimeMs,st.ctimeMs].join(':');
 
@@ -117,7 +121,8 @@ export class BoundedLocalStore {
   private unchangedWrites=0;
   private readOnlyAccountingHits=0;
   private fingerprints=new Map<string,{signature:string;digest:string;at:number}>();
-  telemetry(){return {readOnlyAccountingHits:this.readOnlyAccountingHits,unchangedWrites:this.unchangedWrites,transactions:this.transactions,batchTransactions:this.batchTransactions,batchRecords:this.batchRecords,revisionConflicts:this.revisionConflicts,protectedJobRecords:this.protectedJobRecords,orphanTempsRemoved:this.orphanTempsRemoved,accounting:{enabled:process.env.BRC_INCREMENTAL_STORAGE!=='0',hits:this.accountingHits,reconciliations:this.reconciliations,dirtyRefreshes:this.dirtyRefreshes,leaseConflicts:this.leaseConflicts,markerWrites:this.markerWrites,timestampSkips:this.timestampSkips,entries:this.accounting?.rows.size??0,estimatedBytes:this.accounting?.estimatedBytes??0,accountedBytes:this.accounting?.bytes??null,maxEstimatedBytes:ACCOUNT_BYTES,maxEntries:ACCOUNT_ENTRIES,reconcileMs:RECONCILE_MS,cooperatingWritersOnly:true}, scans:this.scans,metadataChecks:this.metadataChecks,recordReads:this.recordReads,recordWrites:this.recordWrites,quotaSorts:this.quotaSorts,filteredNames:this.filteredNames,combinedRetentions:this.combinedRetentions,rejectedIncompleteScans:this.rejectedIncompleteScans,metadataLookups:this.metadataLookups};}
+  private harnessTrimCursor=new Map<string,string>();
+  telemetry(){return {readOnlyAccountingHits:this.readOnlyAccountingHits,unchangedWrites:this.unchangedWrites,transactions:this.transactions,batchTransactions:this.batchTransactions,batchRecords:this.batchRecords,revisionConflicts:this.revisionConflicts,protectedJobRecords:this.protectedJobRecords,orphanTempsRemoved:this.orphanTempsRemoved,accounting:{enabled:process.env.BRC_INCREMENTAL_STORAGE!=='0',hits:this.accountingHits,reconciliations:this.reconciliations,dirtyRefreshes:this.dirtyRefreshes,leaseConflicts:this.leaseConflicts,markerWrites:this.markerWrites,timestampSkips:this.timestampSkips,entries:this.accounting?.rows.size??0,estimatedBytes:this.accounting?.estimatedBytes??0,accountedBytes:this.accounting?.bytes??null,maxEstimatedBytes:this.accountBytes,maxEntries:this.accountEntries,reconcileMs:RECONCILE_MS,cooperatingWritersOnly:true}, scans:this.scans,metadataChecks:this.metadataChecks,recordReads:this.recordReads,recordWrites:this.recordWrites,quotaSorts:this.quotaSorts,filteredNames:this.filteredNames,combinedRetentions:this.combinedRetentions,rejectedIncompleteScans:this.rejectedIncompleteScans,metadataLookups:this.metadataLookups};}
   constructor(
     readonly name:string,
     private readonly configuredMaxBytes:number,
@@ -138,6 +143,10 @@ export class BoundedLocalStore {
     const n=Number(process.env.BRC_JOB_OUTPUT_QUOTA_BYTES);
     return Number.isFinite(n)&&n>0?Math.min(this.configuredMaxBytes,Math.max(2*1024*1024,Math.floor(n))):this.configuredMaxBytes;
   }
+  private get isHarness(){return this.name==='harness-vnext'&&!this.legacyLayout;}
+  private get accountEntries(){return this.isHarness?HARNESS_SCAN:ACCOUNT_ENTRIES;}
+  private get accountBytes(){return this.isHarness?HARNESS_ACCOUNT_BYTES:ACCOUNT_BYTES;}
+  private get scanLimit(){return this.isHarness?HARNESS_SCAN:MAX_SCAN;}
   private get ttl(){return this.family==='terminal-journal'?24*60*60_000:RECEIPT_TTL;}
   private get syncDurable(){return this.durableEnvelope||this.family==='append-receipts';}
   private get durableEnvelope(){return this.family==='terminal-journal'||this.family==='result-spool';}
@@ -251,8 +260,8 @@ export class BoundedLocalStore {
     }
   }
   private makeAccounting(root:string,generation:string,stamp:string,rows:Entry[]):Accounting|undefined{
-    const limit=accountingBudget();
-    if(!limit||rows.length>ACCOUNT_ENTRIES)return undefined;
+    const limit=accountingBudget(this.accountBytes);
+    if(!limit||rows.length>this.accountEntries)return undefined;
     let bytes=0,estimatedBytes=0;
     const map=new Map<string,Entry>();
     for(const row of rows){
@@ -275,13 +284,13 @@ export class BoundedLocalStore {
     const a=this.accounting;if(!a)return;
     this.accountDelete(row.name);
     a.rows.set(row.name,row);a.bytes+=row.bytes;a.estimatedBytes+=256+2*(row.file.length+row.name.length+row.signature.length);
-    if(a.rows.size>ACCOUNT_ENTRIES||a.estimatedBytes>accountingBudget())this.clearAccounting();
+    if(a.rows.size>this.accountEntries||a.estimatedBytes>accountingBudget(this.accountBytes))this.clearAccounting();
   }
   private async accountingSnapshot(root:string){
     const enabled=process.env.BRC_INCREMENTAL_STORAGE!=='0';
     const generation=await this.readGeneration(root);
     const stamp=directoryStamp(await fs.lstat(root)),now=Date.now();
-    if(!enabled||!accountingBudget()||(this.accounting?.estimatedBytes??0)>accountingBudget())this.clearAccounting();
+    if(!enabled||!accountingBudget(this.accountBytes)||(this.accounting?.estimatedBytes??0)>accountingBudget(this.accountBytes))this.clearAccounting();
     // All supported agent writers publish the generation under the same
     // short lease. No persistent fs.watch handle (Windows deletion can hang).
     const active=enabled;
@@ -324,7 +333,7 @@ export class BoundedLocalStore {
     let limitHit=false,incomplete=false,count=0;
     for await(const dirent of await fs.opendir(root,{bufferSize:32})){
       if(dirent.name==='.brc-owned')continue;
-      if(++count>MAX_SCAN){limitHit=true;incomplete=true;break;}
+      if(++count>this.scanLimit){limitHit=true;incomplete=true;break;}
       if(!dirent.isFile()||dirent.isSymbolicLink())continue;
       if(!dirent.name.endsWith(this.suffix)){
         if(collectTemps){
@@ -359,6 +368,22 @@ export class BoundedLocalStore {
     throw new AgentError('LOCAL_STORE_SCAN_INCOMPLETE','Cannot safely account for local storage. Existing records were not replaced; inspect the owned store and retry.');
   }
   private async mayEvictJob(row:Entry){
+    // A recovery ledger is not disposable history while an operation is
+    // running or its outcome is uncertain. Never trim such records to speed
+    // up the agent. Only recognized terminal records with no unresolved
+    // mutation are eligible for automatic history eviction.
+    if(this.isHarness&&/^(execution|trace)--/.test(row.name)){
+      if(row.bytes>this.maxRecordBytes)return false;
+      try{
+        this.recordReads++;
+        const r=JSON.parse(await fs.readFile(row.file,'utf8'));
+        const category=row.name.startsWith('execution--')?'execution':'trace';
+        if(r?.version!==1||r.id!==row.name.slice(category.length+2,-this.suffixLength))return false;
+        if(!['completed','failed','cancelled'].includes(r.status)||!Number.isFinite(r.finishedAt))return false;
+        if(category==='execution'&&(!Array.isArray(r.steps)||r.steps.some((s:{readOnly?:boolean;state?:string})=>!s.readOnly&&['started','uncertain'].includes(s.state??''))))return false;
+        return true;
+      }catch{return false;}
+    }
     if(this.family==='append-receipts'){
       // A planned append is the only durable evidence of a possible write.
       // Keep it until reconciled or until its existing retention TTL expires.
@@ -391,7 +416,7 @@ export class BoundedLocalStore {
       const current=await fs.lstat(row.file);
       if(!current.isFile()||current.isSymbolicLink()||signature(current)!==row.signature){this.accounting=undefined;if(strict)throw new AgentError('LOCAL_STORE_CONFLICT','Quota candidate changed. Reconcile before publishing.');return false;}
       if(!explicit&&!await this.mayEvictJob(row))return false;
-      if((this.legacyJobs||this.family==='append-receipts')&&signature(await fs.lstat(row.file))!==row.signature){this.clearAccounting();if(strict)throw new AgentError('LOCAL_STORE_CONFLICT','Job record changed during retention.');return false;}
+      if((this.legacyJobs||this.isHarness||this.family==='append-receipts')&&signature(await fs.lstat(row.file))!==row.signature){this.clearAccounting();if(strict)throw new AgentError('LOCAL_STORE_CONFLICT','Job record changed during retention.');return false;}
       await guard?.();
       await fs.unlink(row.file);
       this.accountDelete(row.name);
@@ -403,14 +428,21 @@ export class BoundedLocalStore {
     const prefix=this.prefix(category);
     const selected=rows.filter(e=>e.name.startsWith(prefix)&&this.validId(e.name.slice(prefix.length,-this.suffixLength)));
     const removedNames=new Set<string>();
-    if(selected.length<=keep)return {removed:0,removedBytes:0,removedNames};
+    if(selected.length<=keep){this.harnessTrimCursor.delete(category);return {removed:0,removedBytes:0,removedNames};}
     selected.sort(oldest);
     const protectedNames=typeof protect==='string'?new Set([protect]):protect;
-    let removed=0,removedBytes=0;
+    let removed=0,removedBytes=0,attempts=0;
+    const boundedHistory=this.isHarness&&(category==='execution'||category==='trace'||category==='result');
     // Retain newest evictable records, skipping pinned active jobs. Batch
     // targets are protected together, including older target replacements.
-    for(const row of selected){
-      if(selected.length-removed<=keep)break;
+    // The newest retained window is protected; rotate past pinned records
+    // instead of re-reading the same blocked oldest entries on every call.
+    const candidates=boundedHistory?selected.slice(0,selected.length-keep):selected;
+    const cursor=boundedHistory?candidates.findIndex(e=>e.name===this.harnessTrimCursor.get(category)):-1;
+    for(let i=0;i<candidates.length;i++){
+      if(selected.length-removed<=keep||(boundedHistory&&attempts++>=HARNESS_TRIM_WORK))break;
+      const row=candidates[(cursor+1+i)%candidates.length];
+      if(boundedHistory)this.harnessTrimCursor.set(category,row.name);
       if(!protectedNames?.has(row.name)&&await this.removeEntry(row,guard)){
         removed++;removedBytes+=row.bytes;removedNames.add(row.name);
       }
@@ -541,6 +573,18 @@ export class BoundedLocalStore {
       // No batch member may be quota-evicted by a later member.
       if(items.reduce((n,w)=>n+w.bytes.length,0)>this.maxBytes)throw new AgentError('LOCAL_STORE_QUOTA','Batch targets cannot fit in the local store quota.');
       const generation=await lease.mark(),publishedRows:Publication[]=[];
+      // Incremental migration: on new workflow records, trim a bounded
+      // slice of older completed history. Never require thousands of
+      // synchronous removals on a single edit or tool call.
+      if(this.isHarness&&items.some(w=>!entries.some(e=>e.name===w.name))){
+        for(const category of ['execution','trace','result']){
+          const trimmed=await this.trimRows(entries,category,HARNESS_HISTORY_KEEP,protectedNames,lease.guard);
+          entries=entries.filter(e=>!trimmed.removedNames.has(e.name));
+          accountedBytes-=trimmed.removedBytes;
+        }
+        const additions=items.filter(w=>!entries.some(e=>e.name===w.name)).length;
+        if(entries.length+additions>HARNESS_RECORD_LIMIT)throw new AgentError('LOCAL_STORE_QUOTA','Workflow history record capacity is occupied by protected or unreconciled records. Inspect recovery state before creating more.');
+      }
       if(items.length>1){this.batchTransactions++;this.batchRecords+=items.length;}
       for(const w of items){
       const {category,id,dest,name,bytes,keep}=w;
@@ -712,10 +756,10 @@ export class BoundedLocalStore {
   async exists(){const st=await fs.lstat(this.root()).catch(e=>{if((e as NodeJS.ErrnoException).code==='ENOENT')return null;throw e;});return !!st?.isDirectory()&&!st.isSymbolicLink();}
   /** Fast metadata-only enumeration for cooperative stores. Never creates a
    * missing store, and reconciles on generation change/expiry. */
-  async listAccountedMetadata(category:string,limit=100):Promise<LocalRecordMetadata[]>{
+  async listAccountedMetadata(category:string,limit=100,filterId?:(id:string)=>boolean):Promise<LocalRecordMetadata[]>{
     const prefix=this.prefix(category);
     if(!await this.exists())return [];
-    const project=(entries:Entry[])=>entries.filter(e=>e.name.startsWith(prefix)&&this.validId(e.name.slice(prefix.length,-this.suffixLength)))
+    const project=(entries:Entry[])=>entries.filter(e=>{const id=e.name.slice(prefix.length,-this.suffixLength);return e.name.startsWith(prefix)&&this.validId(id)&&(!filterId||filterId(id));})
       .sort(newest).slice(0,Math.max(1,Math.min(limit,500))).map(e=>metadata(e.name.slice(prefix.length,-this.suffixLength),e));
     return this.serial(async()=>{
       // This optimistic path serves discovery hints only. A later payload

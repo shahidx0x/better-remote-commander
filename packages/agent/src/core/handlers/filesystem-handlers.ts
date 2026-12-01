@@ -98,7 +98,7 @@ export async function handleReadFile(args: unknown): Promise<ServerResult> {
             return createErrorResponse('Configuration not available');
         }
 
-        const defaultLimit = Math.min(2000, Math.max(1, Math.trunc(config.fileReadLineLimit ?? 300)));
+        const defaultLimit = Math.min(20000, Math.max(1, Math.trunc(config.fileReadLineLimit ?? 1000)));
 
         // Convert sheet parameter: numeric strings become numbers for Excel index access
         let sheetParam: string | number | undefined = parsed.sheet;
@@ -252,11 +252,11 @@ export async function handleReadFile(args: unknown): Promise<ServerResult> {
             if (characterTruncated)
                 textContent = textContent.slice(0, maxChars) +
                     '\n\n[OUTPUT TRUNCATED: response exceeded ' + maxChars +
-                    ' characters. For giant lines use read_code_file charOffset/charLength and nextCharOffset to continue. Do not treat this as the complete file.]';
+                    ' characters. For giant lines use run_command to read a bounded substring. Do not treat this as the complete file.]';
             const hasMoreLines = !!status && Number(status[3]) > 0;
             const returnedLines = status ? Number(status[1]) : 0;
             const next = characterTruncated
-                ? {tool:'read_code_file',args:{path:parsed.path,charOffset:0,charLength:50000},
+                ? {tool:'read_file',args:{path:parsed.path,offset:parsed.offset??0,length:1,maxChars:128000},
                    note:'The text budget cut a line. Retrieve character windows with nextCharOffset; do not skip to the next line.'}
                 : hasMoreLines && (parsed.offset??0)>=0
                 ? {tool:'read_file',args:{path:parsed.path,offset:(parsed.offset??0)+returnedLines,length:options.length},
@@ -301,9 +301,9 @@ export async function handleReadFile(args: unknown): Promise<ServerResult> {
 export async function handleReadMultipleFiles(args: unknown): Promise<ServerResult> {
     const parsed = ReadMultipleFilesArgsSchema.parse(args);
     const config = await configManager.getConfig();
-    // 200-line default in a batch prevents 64 medium files from becoming one
-    // huge MCP response. Callers may request up to 2000 lines per file.
-    const defaultLines = Math.min(200, Math.max(1, Math.trunc(config.fileReadLineLimit ?? 300)));
+    // Configured default applies to every file; the combined character budget prevents
+    // a huge MCP response. Callers may request up to 20000 lines per file.
+    const defaultLines = Math.min(20000, Math.max(1, Math.trunc(config.fileReadLineLimit ?? 1000)));
     const requested = [
         ...parsed.paths.map(p => ({ path:p, offset:0, length:defaultLines })),
         ...parsed.files.map(f => ({ ...f, offset:f.offset??0, length:f.length ?? defaultLines })),
@@ -340,11 +340,11 @@ export async function handleReadMultipleFiles(args: unknown): Promise<ServerResu
     const items: Array<{type:string;text?:string;data?:string;mimeType?:string}> = [];
     const addText = (s:string) => {
         if (charsRemaining <= 0) {truncated=true;return;}
-        const cap = Math.min(48_000,charsRemaining);
+        const cap = charsRemaining;
         const cropped = s.length > cap;
         if(cropped)truncated=true;
         const text = cropped ? s.slice(0,cap) +
-            '\n[TRUNCATED: shared/per-file output budget reached; use read_file with offset/length or read_code_ranges. Do not treat as complete content.]' : s;
+            '\n[TRUNCATED: shared/per-file output budget reached; use read_file with offset/length. Do not treat as complete content.]' : s;
         items.push({type:'text',text});
         charsRemaining -= Math.min(cap,s.length);
     };
@@ -361,7 +361,7 @@ export async function handleReadMultipleFiles(args: unknown): Promise<ServerResu
                 continue;
             }
             const page=boundReadText(r.content,r.path,entry.offset,entry.length,
-                Math.min(DEFAULT_READ_CHARS,Math.max(1000,charsRemaining-label.length-500)));
+                Math.max(1000,Math.min(128000,charsRemaining-label.length-500)));
             addText(label+page.text);
             if(page.read.truncated){
                 truncated=true;
@@ -428,7 +428,7 @@ export async function handleWriteFile(args: unknown): Promise<ServerResult> {
             'append_id requires mode=append. Nothing was written.');
         // Configurable per-call line limit, with a universal hard ceiling. A
         // trailing newline is not another line. Nothing is written on failure.
-        const maxLines = Math.min(2000, Math.max(1, Math.trunc(config.fileWriteLineLimit ?? 1000)));
+        const maxLines = Math.min(20000, Math.max(1, Math.trunc(config.fileWriteLineLimit ?? 1000)));
         const maxBytes = 1024 * 1024;
         const bytes = Buffer.byteLength(parsed.content, 'utf8');
         let lineCount:number|undefined;
@@ -438,7 +438,7 @@ export async function handleWriteFile(args: unknown): Promise<ServerResult> {
                 write:{writeCommitted:false,receivedBytes:bytes,...(lineCount!==undefined?{receivedLines:lineCount}:{}),maxBytes,maxLines,
                     recommendedChunkChars:DEFAULT_READ_CHARS,recommendedChunkLines:Math.min(250,maxLines)},
                 recovery:{automaticRetry:false,retryUnchanged:false,
-                    suggestion:'Nothing was written. For new files, send only the next compact chunk with explicit rewrite/append mode. For existing source, prefer focused hash-checked edit_block/edit_files changes; do not replay successful chunks.'}}};
+                    suggestion:'Nothing was written. For new files, send only the next compact chunk with explicit rewrite/append mode. For existing source, prefer focused edit_block/edit_files changes; do not replay successful chunks.'}}};
         };
         if (bytes > maxBytes)
             return limitFailure('WRITE_SIZE_LIMIT',
@@ -449,7 +449,7 @@ export async function handleWriteFile(args: unknown): Promise<ServerResult> {
         if (lineCount > maxLines)
             return limitFailure('WRITE_LINE_LIMIT',
                 'No file changed: ' + lineCount + ' lines exceeds your ' + maxLines +
-                '-line fileWriteLineLimit (hard max: 2000). Use smaller mode=append chunks, ' +
+                '-line fileWriteLineLimit (hard max: 20000). Use smaller mode=append chunks, ' +
                 'or focused edit_block/edit_files changes. Existing files require explicit mode.');
 
         // Prevent silent accidental overwrites. A caller intending to append
@@ -478,7 +478,7 @@ export async function handleWriteFile(args: unknown): Promise<ServerResult> {
                 ...(receipt?{appendReceipt:receipt,appendId:receipt.appendId,
                   alreadyApplied:receipt.alreadyApplied,writeCommitted:true}:{writeCommitted:true}),
                 thisChunkComplete:true,moreChunksUnknown:true,
-                continueOnlyIfNeeded:'If more intended content remains, use mode=append with ONLY the next chunk. Do not replay this successful chunk. For existing code, verify hash/readback and use hash-checked changes. The caller decides when the complete file is finished.'
+                continueOnlyIfNeeded:'If more intended content remains, use mode=append with ONLY the next chunk. Do not replay this successful chunk. For existing code, verify readback and use changes. The caller decides when the complete file is finished.'
             }}
         };
     } catch (error) {

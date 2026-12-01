@@ -20,8 +20,12 @@ interface EvidenceRecord{
 const digest=(v:string|Buffer)=>createHash('sha256').update(v).digest('hex');
 const recId=(root:string)=>digest((process.platform==='win32'?path.resolve(root).toLowerCase():path.resolve(root))).slice(0,40);
 const lanes=new Map<string,Promise<void>>();
+// Evidence is live by default. It is never required for a file write.
+// Keep bounded metadata only; a restart deliberately resets verification.
+const memory=new Map<string,EvidenceRecord>();
+const persistent=()=>process.env.BRC_DURABLE_CODING==='1'||process.env.BRC_OPERATION_RECEIPTS==='1';
 let hashReads=0,snapshotReturns=0,staleFastReturns=0;
-export function verificationPerformanceStatus(){return {hashReads,snapshotReturns,staleFastReturns,activeProjectLanes:lanes.size};}
+export function verificationPerformanceStatus(){return {hashReads,snapshotReturns,staleFastReturns,activeProjectLanes:lanes.size,persistent:persistent(),memoryProjects:memory.size};}
 async function inProjectLane<T>(root:string,fn:()=>Promise<T>):Promise<T>{
  const key=recId(root),prior=lanes.get(key)??Promise.resolve();
  const run=prior.catch(()=>{}).then(fn),tail=run.then(()=>{},()=>{});
@@ -51,11 +55,14 @@ async function hashState(file:string):Promise<HashState>{
  }catch(e){checkCancelled();return (e as NodeJS.ErrnoException)?.code==='ENOENT'?'missing':'unavailable';}
 }
 async function load(root:string):Promise<EvidenceRecord>{
- const id=recId(root),old=await harnessStateStore.get<EvidenceRecord>('verification',id);
+ const id=recId(root),old=persistent()?await harnessStateStore.get<EvidenceRecord>('verification',id):memory.get(id);
  return old?.version===VERSION?old:{version:VERSION,id,root:path.resolve(root),revision:0,changedPaths:[],unknownMutation:false};
 }
 async function save(record:EvidenceRecord){
- await harnessStateStore.put('verification',record.id,record,{keep:MAX_PROJECTS});
+ if(persistent()){await harnessStateStore.put('verification',record.id,record,{keep:MAX_PROJECTS});return;}
+ // Bound both count and retained path metadata; no source text is retained.
+ memory.delete(record.id);memory.set(record.id,record);
+ while(memory.size>MAX_PROJECTS)memory.delete(memory.keys().next().value!);
 }
 export function isTrackedMutation(tool:string,args:Record<string,unknown>){
  if(['write_file','edit_block','edit_files','workspace_batch','edit_code_ranges','replace_symbol','delete_file','move_file','apply_patch'].includes(tool))return true;
@@ -115,8 +122,8 @@ export async function linkEvidenceReset(root:string){
  return inProjectLane(root,async()=>{const r=await load(root);r.changedPaths=[];r.unknownMutation=false;await save(r);});
 }
 export async function verificationEvidenceStatus(){
- const rows=await harnessStateStore.list<EvidenceRecord>('verification',12);
- return {projects:rows.map(x=>({root:x.value.root,revision:x.value.revision,changedPaths:x.value.changedPaths.length,
+ const rows=persistent()?await harnessStateStore.list<EvidenceRecord>('verification',12):[...memory.values()].reverse().slice(0,12).map(value=>({value}));
+ return {persistent:persistent(),projects:rows.map(x=>({root:x.value.root,revision:x.value.revision,changedPaths:x.value.changedPaths.length,
    evidenceId:x.value.verification?.id??null,verifiedAt:x.value.verification?.at??null})),
    policy:'Evidence is tied to tracked file hashes and a mutation revision. Later agent mutations or external changes to tracked files make it stale.'};
 }

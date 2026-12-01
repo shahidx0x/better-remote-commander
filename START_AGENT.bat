@@ -61,7 +61,11 @@ rem Keep a local, bounded failure-only log unless the owner explicitly opts out.
 if not defined BRC_ERROR_LOG set "BRC_ERROR_LOG=1"
 rem Responsive profile: fast native commands + concurrent I/O, without parallel CPU-heavy jobs.
 set "BRC_RESOURCE_PROFILE=responsive"
-rem Rolling newest 100 KiB of BRC activity in the local console; no disk transcript.
+rem Rolling activity in RAM; full disk tool transcript is opt-in.
+if not defined BRC_TOOL_HISTORY set "BRC_TOOL_HISTORY=0"
+if not defined BRC_SOURCE_PAGE_CACHE set "BRC_SOURCE_PAGE_CACHE=0"
+set "BRC_NATIVE_ONLY=1"
+set "BRC_REQUIRE_SOURCE_HASH=0"
 if not defined BRC_ROLLING_LOG_UI set "BRC_ROLLING_LOG_UI=1"
 set "BRC_MAX_JOBS=1"
 set "BRC_MAX_CONCURRENCY=6"
@@ -78,9 +82,9 @@ if errorlevel 1 (
 echo [BRC] Starting responsive agent: up to 6 hardware/load-adapted I/O calls, 1 heavy job...
 echo [BRC] Controls: M settings, S status, L activity, V verbose
 if "%~1"=="" (
-  start "" /b /belownormal /wait node "%BRC_ROOT%packages\agent\dist\cli.js" --auto-connect
+  start "" /b /normal /wait node "%BRC_ROOT%packages\agent\dist\cli.js" --auto-connect
 ) else (
-  start "" /b /belownormal /wait node "%BRC_ROOT%packages\agent\dist\cli.js" %*
+  start "" /b /normal /wait node "%BRC_ROOT%packages\agent\dist\cli.js" %*
 )
 set "BRC_EXIT=%errorlevel%"
 popd

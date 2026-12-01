@@ -41,7 +41,7 @@ export const TOOL_CHOICES: Record<string, ToolChoice> = {
   },
   write_file: {
     use: 'Create, replace, or append ONE selected file.',
-    instead: 'For several existing code files use apply_patch or hash-checked edit_files; for a focused text replacement use edit_block; for PDF creation/editing use write_pdf.',
+    instead: 'For several existing code files use edit_files or workspace_batch; for a focused text replacement use edit_block; for PDF creation/editing use write_pdf.',
     caveat: 'Hard limits: 2000 lines and 1 MiB per call (new default 1000 lines). A rejected write changes nothing. Successful append/rewrite confirms only that chunk; verify before retrying after an uncertain connection.',
   },
   write_pdf: {
@@ -101,8 +101,8 @@ export const TOOL_CHOICES: Record<string, ToolChoice> = {
     instead: 'For file text use read_file / read_multiple_files; for directory members use list_directory.',
   },
   edit_block: {
-    use: 'Make a small exact find-and-replace or supported structural edit in ONE file.',
-    instead: 'For multi-hunk existing source changes use apply_patch or hash-checked edit_files; for one exact snippet use edit_block.',
+    use: 'Make exact focused replacements in ONE file; group ALL known hunks in edits[] in ONE call.',
+    instead: 'For several files use direct exact edit_files or workspace_batch; avoid separate read/edit calls for every hunk.',
     caveat: 'Use exact old_string/new_string; default one occurrence. Explicit replace_all=true changes every exact match, never ambiguous by default. On mismatch, use returned sourceSha256, candidateLines and next read window; do not fuzzy-guess or blindly retry. FILE_CONFLICT requires inspecting the latest hash. Check partialApplied for Office files.',
   },
   start_process: {
@@ -183,8 +183,8 @@ export const TOOL_CHOICES: Record<string, ToolChoice> = {
     caveat: 'Add/Delete/Move/Update patches preflight all paths and source hashes. Update requires exact unique context. Per-file commit with best-effort rollback, not crash-atomic across files.',
   },
   edit_files: {
-    use: 'Make hash-checked exact replacements in several UTF-8 files, validating all before publication.',
-    instead: 'For one tiny edit use edit_block; for explicit post-edit verification use run_project_checks. Hash-checked patches are not a crash-atomic multi-file transaction.',
+    use: 'Make exact replacements (hash optional) in several UTF-8 files, validating all before publication.',
+    instead: 'For one tiny edit use edit_block; for explicit post-edit verification use run_project_checks. Multi-file patches are not a crash-atomic multi-file transaction.',
     caveat: 'Rollback is best effort, not a crash-atomic project transaction.',
   },
   batch_tools: {
@@ -322,7 +322,7 @@ export const TOOL_CHOICES: Record<string, ToolChoice> = {
     caveat: 'Never report checks as passed unless fresh evidence is included.',
   },
   workspace_batch: {
-    use: 'Coordinate MULTIPLE hash-checked file edits, post-edit reads and agreed checks in one MCP request.',
+    use: 'Coordinate MULTIPLE exact file edits, post-edit reads and agreed checks in one MCP request.',
     instead: 'For only file reads use read_multiple_files; for independent mixed reads use batch_tools; for one tiny edit use edit_block.',
     caveat: 'dryRun=true by default; set false only when authorized. Rollback is best effort.',
   },
@@ -421,8 +421,8 @@ export const TOOL_WORKFLOWS: Record<string,string> = {
   read_code_file: 'START: path,offset,length for code + SHA-256; if a single line is oversized use charOffset/charLength, then follow nextCharOffset. Keep the full-file hash for edits.',
   read_code_ranges: 'START: multiple exact known line ranges; check returned hashes. NEXT: narrow or paginate if snippets are truncated.',
   write_file: 'START: mode=rewrite for new files; mode=append for chunks. For durable duplicate-safe append provide a stable append_id (16-128 chars), optionally expected_sha256; max 8 MiB resulting file. Replaying the SAME ID safely reports alreadyApplied, but a changed file returns APPEND_OUTCOME_UNCERTAIN, never blind replay. Ordinary legacy append without append_id is NOT idempotent. Chunk limit 1 MiB / 2000 lines. Strict source mode uses expected_sha256 for other source mutations.',
-  edit_block: 'START: read the file and provide exact unique old_string/new_string; replace_all:true explicitly authorizes all exact occurrences. On EDIT_TEXT_NOT_FOUND inspect candidateLines/sourceSha256/next read range. Prefer expected_sha256 or expected replacement counts. NEXT: inspect changed content/diff; on conflict reread source, never force an uncertain edit.',
-  workspace_batch: 'START: hash-checked changes with dryRun=true; inspect validation. APPLY: dryRun=false only with user authorization. NEXT: inspect per-file hashes and actual check results. Rollback is best effort; never replay an uncertain commit.',
+  edit_block: 'START: batch known hunks in edits[] with a fresh expected_sha256. Use minimal unique exact anchors. replace_all:true explicitly authorizes all exact occurrences. On failure reuse exact candidateWindow/sourceSha256 if sufficient; otherwise NEXT_READ. Success returns committed SHA-256: reuse for follow-up edits if needed, no redundant reread. Verify combined diff/checks once after the logical change.',
+  workspace_batch: 'START: group create/rewrite or exact changes, hashes optional. APPLY: dryRun=false for an authorized change. NEXT: inspect results and any selected checks. Rollback is best effort; never replay an uncertain commit.',
   batch_tools: 'START: group INDEPENDENT reads in mode=auto; use maxChars. Writes are ordered barriers; a prior successful write is not rolled back if a later step fails. NEXT: read skipped/truncated results separately.',
   apply_patch: 'START: cwd root + *** Begin Patch and Update/Add/Delete/Move File sections. Update uses @@ unique whole-line context; Add has + lines, Move uses source -> destination or Update File + Move to. Preview dryRun=true. All paths and hashes preflighted; rollback best-effort, no cross-file crash atomicity.',
   run_command: 'START: prefer program + literal args + absolute cwd for Git/Node/Python/dotnet/rg (no shell quoting); command + shell is for scripts/pipelines. Windows uses the configured shell (often cmd.exe); PowerShell 5.1 cannot parse &&/||. Safe native chains auto-select cmd.exe when PowerShell 5.1 was selected implicitly; for CMD syntax pass shell:"cmd.exe", and raw:true for diagnostics. NEXT: inspect structuredContent.exitCode/error.code/recovery; COMMAND_FAILED is a real nonzero exit, TIMEOUT exceeded execution time, SHELL_SYNTAX changed nothing. Never retry identically without correction. Use start_process for interactive/long-running work.',
@@ -440,7 +440,7 @@ export const TOOL_WORKFLOWS: Record<string,string> = {
 };
 // Tool schemas remain available in full; route text stays complete, while
 // verbose details receive a smaller bounded token/metadata budget.
-export const MAX_DISCOVERY_DESCRIPTION_CHARS=870;
+export const MAX_DISCOVERY_DESCRIPTION_CHARS=840;
 /** Prefix use / avoid / next-step rules. Never mutate tool schemas, names or permissions. */
 export function addToolChoice<T extends { name: string; description: string }>(tool: T): T {
   const rule = TOOL_CHOICES[tool.name];
@@ -449,7 +449,7 @@ export function addToolChoice<T extends { name: string; description: string }>(t
   // Never hide parallelism/features behind the generic 870-character clip.
   // Omit the legacy fixed-three sample option; local admission is adaptive.
   if(tool.name==='code_mode')return {...tool,description:CODE_MODE_DISCOVERY_DESCRIPTION.replace(',{max_concurrency:3}','')+
-    '\nPARALLEL FIRST: Prefer tools.parallelSafe for suitable independent reads/searches/commands; submit independent outer code_mode workflows concurrently when supported. Await dependencies and serialize competing writes.'};
+    '\nPARALLEL FIRST only inside a chosen workflow: overlap suitable independent reads/searches/commands when useful. Await dependencies and serialize competing writes.'};
   const guide = 'USE WHEN: ' + rule.use +
     '\nUSE INSTEAD: ' + rule.instead +
     (rule.caveat ? '\nIMPORTANT: ' + rule.caveat : '') +

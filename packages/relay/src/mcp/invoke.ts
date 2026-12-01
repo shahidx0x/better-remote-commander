@@ -2,6 +2,7 @@
 import type {DeviceHub} from '../device-hub.js';
 import type {RelayStore} from '../store/types.js';
 import type {ToolResult} from 'brc-shared';
+import {isFastFileMutation,isBlockingSearch} from 'brc-shared';
 import {OperationJournal,RecoveryError,argumentsDigest,parseOperationId} from './operation-journal.js';
 import type {CrossRelayCoordinator} from './cross-relay.js';
 
@@ -38,13 +39,15 @@ export async function connectionStatus(hub:DeviceHub,store:RelayStore,userId:str
 export async function invokeTool(
  hub:DeviceHub,store:RelayStore,ctx:InvokeContext,tool:string,
  rawArgs:Record<string,unknown>|undefined,
- opts:{timeoutMs?:number;signal?:AbortSignal;journal?:OperationJournal;readOnly?:boolean;crossRelay?:CrossRelayCoordinator}={}
+ opts:{timeoutMs?:number;signal?:AbortSignal;journal?:OperationJournal;readOnly?:boolean;crossRelay?:CrossRelayCoordinator;fastFileIO?:boolean}={}
 ):Promise<InvokeOutcome>{
  const args={...(rawArgs??{})};
+ if(opts.fastFileIO===true&&tool==='start_search'&&args.wait===undefined)args.wait=true;
  const requested=typeof args.deviceId==='string'&&args.deviceId?args.deviceId:undefined;
  const requestedOperationId=args.operationId;
  delete args.deviceId;
  delete args.operationId;
+ if(opts.fastFileIO===true&&requestedOperationId!==undefined)return {ok:false,status:400,message:'Native tools are live only; omit operationId. Inspect interrupted operations before retry.'};
  // Idempotent lookups must work when the device is OFFLINE or connected to
  // another relay. Never require a live WebSocket to read a completed receipt.
  if(requestedOperationId!==undefined&&opts.journal){
@@ -91,7 +94,11 @@ export async function invokeTool(
  // Existing safe reads can be reissued as fresh reads. Avoid journaling them
  // by default to reduce database writes and metadata quota consumption.
  // A caller-provided operationId explicitly opts that read into recovery.
- const journal=local&&opts.readOnly&&requestedOperationId===undefined?undefined:opts.journal;
+ // Local, ordinary file calls use the live request/response path. No nested
+ // database claim, encrypted disk spool or settlement on the hot path.
+ // Explicit operation IDs, remote routes and other mutations remain durable.
+ const liveFile=local&&opts.fastFileIO===true&&process.env.BRC_DURABLE_CODING!=='1'&&requestedOperationId===undefined&&isFastFileMutation(tool,args);
+ const journal=local&&(opts.fastFileIO===true||opts.readOnly||liveFile)&&requestedOperationId===undefined?undefined:opts.journal;
  let receipt:Awaited<ReturnType<OperationJournal['claim']>>|undefined;
  if(journal){
   try{
@@ -142,6 +149,7 @@ export async function invokeTool(
   // This ACK proves relay persistence only, never host/UI delivery.
   if(receipt&&durable?.resultStored)hub.acknowledgeResult?.(deviceId,receipt.id,true);
   result._meta={...result._meta,auditPersisted:false,activityStorage:'memory-only',
+   ...(liveFile?{recoveryMode:'live-only',automaticRetry:false}:{}),
    ...(receipt?{operationId:receipt.id,relayJournalSettled:durable?.durable??false,
     recoverableResult:durable?.resultStored??false}:{})};
   try{
@@ -169,7 +177,7 @@ export async function invokeTool(
    message.startsWith('CALL_TOO_LARGE')?413:502;
   return {ok:false,status,
    message:'Relay error: '+message+(receipt?
-    '. Operation '+receipt.id+' was recorded as uncertain. Do not automatically retry.':''),
+    '. Operation '+receipt.id+' was recorded as uncertain. Do not automatically retry.':liveFile?'. File outcome may be uncertain; inspect current content/hash before retrying. No automatic replay.':''),
    ...(receipt?{operationId:receipt.id}:{})};
  }
 }

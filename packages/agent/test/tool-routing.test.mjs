@@ -30,7 +30,7 @@ test('confusing neighboring tools are differentiated without claiming unsupporte
     ['read_code_file', /SHA-256/i, /read_code_ranges/i],
     ['read_code_ranges', /multiple KNOWN line ranges/i, /read_multiple_files/i],
     ['batch_tools', /INDEPENDENT different/i, /read_multiple_files/i],
-    ['workspace_batch', /MULTIPLE hash-checked file edits/i, /batch_tools/i],
+    ['workspace_batch', /MULTIPLE exact file edits/i, /batch_tools/i],
     ['run_command', /ONE-SHOT command/i, /start_process/i],
     ['start_process', /long-running or interactive/i, /run_command/i],
     ['code_diagnostics', /syntax parsing/i, /compiler/i],
@@ -57,7 +57,8 @@ test('confusing neighboring tools are differentiated without claiming unsupporte
   assert.match(TOOL_CHOICES['docker_inventory'].caveat, /UNKNOWN/i);
   assert.match(TOOL_CHOICES['worker_patch'].caveat, /does not apply/i);
   assert.match(TOOL_CHOICES['code_mode'].instead,/large or truncated.*NOT a fallback signal/i);
-  assert.match(TOOL_CHOICES['code_mode'].caveat,/stay in Code Mode/i);
+  assert.match(TOOL_CHOICES['code_mode'].caveat,/reuse existing handles/i);
+  assert.match(TOOL_CHOICES['code_mode'].use,/OPTIONAL/i);
   assert.match(byName.get('code_mode').description,/large or truncated Code Mode output is NOT a fallback signal/i);
 });
 

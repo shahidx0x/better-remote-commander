@@ -147,14 +147,14 @@ export function buildToolDefinitions(): ToolDefinition[] {
                 DO NOT use this tool to edit DOCX files. Use 'edit_block' with old_string/new_string instead.
                 To CREATE a new DOCX, use write_file with .docx extension — text content with markdown headings (#, ##, ###) is converted to styled DOCX paragraphs.
 
-                EFFICIENCY: This tool is for one file. For 2+ known UTF-8 file edits, use workspace_batch (hash-checked changes + readback + checks) instead of repeated write_file calls. For one modest file, write the entire content in ONE call; do NOT split ordinary files into arbitrary 25–30-line chunks. Use append only when continuation is genuinely needed. For safer targeted edits use edit_block with an expected SHA-256, or workspace_batch for coordinated changes.
+                EFFICIENCY: This tool is for one file. For 2+ known UTF-8 file edits, use workspace_batch (exact changes + optional readback/checks) instead of repeated write_file calls. For one modest file, write the entire content in ONE call; do NOT split ordinary files into arbitrary 25–30-line chunks. Use append only when continuation is genuinely needed. For safer targeted edits use edit_block with exact source context, or workspace_batch for coordinated changes.
 
                 FORMAT HANDLING (by extension):
                 - Text files: String content
                 - Excel (.xlsx, .xls, .xlsm): JSON 2D array or {"SheetName": [[...]]}
                   Example: '[["Name","Age"],["Alice",30]]'
 
-                Direct plain-text writes are limited to the configured fileWriteLineLimit (new default: 1000 lines, hard maximum: 2000) and 1 MiB UTF-8 per call. Oversized writes fail BEFORE changing files with WRITE_LINE_LIMIT/WRITE_SIZE_LIMIT. For large new files use mode=rewrite then explicit mode=append chunks; for edits of existing code use hash-checked workspace_batch or edit_block. Existing nonempty files require explicit mode to avoid accidental overwrites.
+                Direct plain-text writes are limited to the configured fileWriteLineLimit (new default: 1000 lines, hard maximum: 2000) and 1 MiB UTF-8 per call. Oversized writes fail BEFORE changing files with WRITE_LINE_LIMIT/WRITE_SIZE_LIMIT. For large new files use mode=rewrite then explicit mode=append chunks; for edits of existing code use workspace_batch or exact edit_block. Existing nonempty files require explicit mode to avoid accidental overwrites.
                 Only works within allowed directories.
 
                 ${PATH_GUIDANCE}
@@ -483,9 +483,9 @@ export function buildToolDefinitions(): ToolDefinition[] {
         description: `
                 Apply surgical edits to files.
 
-                BEST PRACTICE: Make multiple small, focused edits rather than one large edit.
-                Each edit_block call should change only what needs to be changed - include just enough
-                context to uniquely identify the text being modified.
+                BEST PRACTICE: Group all known focused replacements in ONE edits[] call per file.
+                For several files use edit_files or apply_patch in Code Mode. Use exact unique
+                anchors with enough context; do not issue one remote tool call per small replacement.
 
                 FORMAT HANDLING (by extension):
 
@@ -527,10 +527,9 @@ export function buildToolDefinitions(): ToolDefinition[] {
                 in ONE call. For text files it is all-or-nothing: if any edit fails to match, nothing
                 is written and the failing edit is reported.
 
-                When a close but non-exact match is found, a character-level diff is shown in the format:
-                common_prefix{-removed-}{+added+}common_suffix to help you identify what's different.
+                A failed exact match returns bounded current source and its hash when available; correct the anchor using this evidence. Never guess a write target.
 
-                edit_block warns about oversized search/replacement blocks. Unlike write_file's strict per-call create/append limit, it operates on existing files using focused exact replacements and atomic publication. Prefer small hash-checked edits and use workspace_batch for large coordinated changes.
+                edit_block warns about oversized search/replacement blocks. Unlike write_file's strict per-call create/append limit, it operates on existing files using focused exact replacements and atomic publication. Prefer focused exact edits and use workspace_batch for large coordinated changes.
 
                 ${PATH_GUIDANCE}
                 ${CMD_PREFIX_DESCRIPTION}`,

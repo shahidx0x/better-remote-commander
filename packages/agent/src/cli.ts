@@ -20,12 +20,18 @@
 import './runtime/resource-profile.js';
 import os from 'node:os';
 import { getResourceProfileStatus } from './runtime/resource-profile.js';
-import { workerCoordinator } from './runtime/worker-coordination.js';
 import { listenForTerminalShortcuts } from './terminal-shortcuts.js';
 import { createTerminalPrompts, resolveStartupConnection, shouldPromptForConnection, type ConnectionOptions } from './terminal-setup.js';
-import { startResourceMaintenance, stopResourceMaintenance } from './runtime/resource-limits.js';
 import { applyLegacyEnv } from 'brc-shared';
 applyLegacyEnv();
+// Production agent is direct native-only. No optional harness activation.
+process.env.BRC_NATIVE_ONLY='1';
+if(process.env.BRC_NATIVE_ONLY==='1'){
+ process.env.BRC_REQUIRE_SOURCE_HASH='0';process.env.BRC_SOURCE_PAGE_CACHE='0';
+ process.env.BRC_TOOL_HISTORY='0';process.env.BRC_DURABLE_AGENT_SPOOL='0';
+ process.env.BRC_CALL_OUTCOME_RECEIPTS='0';process.env.BRC_OPERATION_RECEIPTS='0';
+ process.env.BRC_DURABLE_CODING='0';process.env.BRC_JOB_OUTPUT_SPILL='0';
+}
 import { WsClient } from './transport/ws-client.js';
 import { pairDevice, loadCredentials, clearCredentials, type DeviceCredentials } from './transport/pairing.js';
 import { callTool, listTools } from './dispatcher.js';
@@ -35,10 +41,7 @@ import { activity } from './runtime/activity.js';
 import { toolHistory } from './core/utils/toolHistory.js';
 import { formatHeartbeat,LOG_HEARTBEAT_INTERVAL_MS,heartbeatSignature,shouldPrintHeartbeat,
   type HeartbeatCheckpoint } from './runtime/heartbeat.js';
-import { projectIndex } from './runtime/project-index.js';
-import { codeGraph } from './runtime/code-graph.js';
 import { consoleBanner, controlHint, connectionPanel, recentActivity, type AgentTerminal } from './terminal-ui.js';
-import { clearCodeCache } from './runtime/code-structure.js';
 import { runPluginCommand } from './plugins/cli-commands.js';
 import { isTermuxRuntime, platformCapabilities } from './runtime/platform-capabilities.js';
 
@@ -152,7 +155,6 @@ if (!creds) {
 await toolHistory.start().catch(error=>
   console.error('Tool history unavailable: '+(error instanceof Error?error.message:'I/O error')+
     '. Agent tools continue without persistent history.'));
-await startResourceMaintenance();
 const resourceProfile = getResourceProfileStatus();
 log('info', `Resource profile: ${resourceProfile.profile} (${resourceProfile.selection}); ${resourceProfile.cpuParallelism} available CPUs, ${(resourceProfile.totalMemoryBytes / (1024 ** 3)).toFixed(1)} GiB RAM, ${resourceProfile.maxConcurrentJobs} background jobs, ${resourceProfile.maxToolConcurrency} tool calls.`);
 setCurrentClient({ name: 'brc-agent', version: AGENT_VERSION });
@@ -317,13 +319,12 @@ function shutdown(reason: string): void {
   console.log(`\n${reason}; stopping agent`);
   runningAbort.abort();
   livePrompts?.close();
-  stopResourceMaintenance();
   if (heartbeatTimer) clearInterval(heartbeatTimer);
   client?.stop();
-  projectIndex.close();
-  codeGraph.clear();
-  clearCodeCache();
-  workerCoordinator.clear();
+
+
+
+
   const exit = () => process.exit(0);
   const timer = setTimeout(exit, 1500);
   import('./core/config-manager.js')

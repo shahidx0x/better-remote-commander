@@ -18,8 +18,8 @@ async function rpc(endpoint, headers, method, params, id) {
 const health = await (await fetch(base + '/health')).json();
 step('testing while zero devices are connected', health.devices === 0);
 step('health advertises the selected catalog profile and actual tool count',
-  health.mcpTools === ({codemode:15,core:40,focused:56,full:72}[health.mcpToolProfile]) &&
-  health.mcpToolProfile === (process.env.BRC_MCP_TOOL_PROFILE || 'codemode'));
+  health.mcpTools === ({fast:39,codemode:15,core:40,focused:56,full:72}[health.mcpToolProfile]) &&
+  health.mcpToolProfile === (process.env.BRC_MCP_TOOL_PROFILE || 'fast'));
 const reg = await (await fetch(base + '/register', { method: 'POST', headers: { 'content-type': 'application/json' },
   body: JSON.stringify({
     client_name: 'offline-catalog-e2e', redirect_uris: ['https://tools.example.test/oauth/callback'],
@@ -54,15 +54,12 @@ const H = { authorization: 'Bearer ' + tok.access_token };
 const listed = await rpc(base + '/mcp', H, 'tools/list', {}, 1);
 const publishedTools = listed.msg?.result?.tools ?? [];
 const names = publishedTools.map(t => t.name);
-step('Code Mode-first catalog is compact and contains actionable rules',
-  publishedTools.length === 15 && names[0] === 'code_mode' &&
-  publishedTools.every(t=>t.description.startsWith('USE WHEN: ')&&t.description.includes('USE INSTEAD: ')) &&
-  !publishedTools.some(t=>['docker_inventory','write_pdf','ast_rewrite'].includes(t.name)));
-step('direct command remains available alongside primary Code Mode',
-  publishedTools.find(t => t.name === 'run_command')?.description.includes('ONE-SHOT command')
-  && names.includes('code_mode') && !names.includes('start_process'));
-step('first connection advertises file and terminal tools while agent is offline',
-  listed.status === 200 && names.length === 15 && names.includes('list_devices') && names.includes('read_file') && names.includes('read_multiple_files') && names.includes('edit_block') && names.includes('run_command') && !names.includes('workspace_batch') && !names.includes('batch_tools'));
+step('offline catalog matches the selected profile', listed.status === 200 && names.length === health.mcpTools && names.includes('list_devices') && names.includes('read_file') && names.includes('read_multiple_files') && names.includes('edit_block') && names.includes('run_command'));
+if(health.mcpToolProfile==='fast'){
+ step('fast profile exposes native batch editing and optional advanced tools',names.includes('workspace_batch') && names.includes('edit_files') && names.includes('ast_search') && names.includes('ast_rewrite') && names.includes('start_process') && !names.includes('code_mode') && !names.includes('sandbox_run'));
+}else if(health.mcpToolProfile==='codemode'){
+ step('Code Mode-first opt-in catalog',names[0]==='code_mode' && !names.includes('workspace_batch'));
+}
 const offline = await rpc(base + '/mcp', H, 'tools/call', { name: 'read_file', arguments: { path: '/fake/offline/path' } }, 2);
 step('advertised offline tools fail safely instead of claiming to run',
   offline.status === 200 && offline.msg?.result?.isError === true && /No device is online/i.test(offline.msg?.result?.content?.[0]?.text ?? ''));

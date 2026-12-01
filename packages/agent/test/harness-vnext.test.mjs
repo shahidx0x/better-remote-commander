@@ -9,6 +9,7 @@ const scratch=mkdtempSync(path.join(realpathSync.native(tmpdir()),'brc-harness-v
 const home=path.join(scratch,'home');
 const project=path.join(scratch,'project');
 process.env.BRC_HOME=home;
+process.env.BRC_DURABLE_CODING='1';
 process.env.BRC_LOG_FILE='0';
 process.env.BRC_LOG_LEVEL='silent';
 process.env.BRC_ERROR_LOG='0';
@@ -701,7 +702,7 @@ test('next Code Mode workflow receives a compact crash recovery capsule for its 
   });
   const catalog=[{name:'read_file',description:'read',inputSchema:{type:'object'},annotations:{readOnlyHint:true}}];
   const source='const r=await tools.call("read_file",{path:'+JSON.stringify(target)+'}); return r.recoveryCapsule;';
-  const out=await executeCodeMode(args(source,{max_calls:4}),catalog,async()=>text('export const recovery = true;'));
+  const out=await executeCodeMode(args(source,{max_calls:4,durable:true}),catalog,async()=>text('export const recovery = true;'));
   assert.equal(out.isError,undefined,JSON.stringify(out));
   assert.equal(out.structuredContent.result.status,'uncertain');
   assert.equal(out.structuredContent.result.uncertainMutation.tool,'edit_block');

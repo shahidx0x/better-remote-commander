@@ -45,13 +45,7 @@ function portableDescription(name, original) {
   }
   return description;
 }
-const preferredOrder = [
-  'code_mode', 'read_multiple_files', 'batch_tools', 'workspace_batch',
-  'read_code_ranges', 'read_code_context', 'read_file', 'read_code_file', 'start_search',
-  'project_context', 'context_pack', 'project_map', 'code_outline',
-  'edit_files', 'edit_block', 'write_file',
-  'run_command', 'discover_checks', 'run_project_checks', 'git_status', 'git_diff',
-];
+const preferredOrder = [];
 const ranks = new Map(preferredOrder.map((name, i) => [name, i]));
 // Stable tool ordering improves discoverability of the fast multi-file workflow,
 // without hiding less-common tools or changing authorization/execution.
@@ -59,7 +53,7 @@ const definitions = listTools().map(({ name, description, inputSchema, annotatio
   ({ name, description: portableDescription(name, description), inputSchema, ...(annotations ? { annotations } : {}) }))
   .sort((a, b) => (ranks.get(a.name) ?? 999) - (ranks.get(b.name) ?? 999));
 const names = new Set(definitions.map(tool => tool.name));
-if (definitions.length < 20 || names.size !== definitions.length)
+if (definitions.length !== 36 || names.size !== definitions.length)
   throw new Error('Refusing to generate incomplete or duplicate tool definitions');
 const body = JSON.stringify(definitions, null, 2);
 const source = [

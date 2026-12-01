@@ -2,6 +2,8 @@
 import { randomBytes } from 'node:crypto';
 import { applyLegacyEnv } from 'brc-shared';
 applyLegacyEnv();
+// The production relay publishes the direct native catalog only.
+process.env.BRC_MCP_TOOL_PROFILE='fast';
 import { buildRelay, loadConfig } from './app.js';
 
 const cfg = loadConfig();

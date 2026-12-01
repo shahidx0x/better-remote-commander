@@ -37,12 +37,13 @@ RUN pnpm install --frozen-lockfile --filter brc-relay... --config.confirmModules
 RUN pnpm --filter brc-shared build && pnpm --filter brc-relay build
 # Reject stale/incomplete catalog artifacts before producing a release image.
 RUN test -f packages/relay/dist/mcp/agent-tools.catalog.js \
-    && grep -Fq '"name": "code_mode"' packages/relay/src/mcp/agent-tools.catalog.ts \
-    && node --input-type=module -e "import('./packages/relay/dist/mcp/server.js').then(m => { if(m.mcpToolProfile() !== 'codemode' || !m.exposeMcpAgentTool('code_mode')) process.exit(1); }).catch(() => process.exit(1))"
+    && grep -Fq '"name": "ast_search"' packages/relay/src/mcp/agent-tools.catalog.ts \
+    && grep -Fq '"name": "ast_rewrite"' packages/relay/src/mcp/agent-tools.catalog.ts \
+    && node --input-type=module -e "import('./packages/relay/dist/mcp/server.js').then(m => { if(m.mcpToolProfile() !== 'fast' || !m.exposeMcpAgentTool('workspace_batch') || m.exposeMcpAgentTool('sandbox_run') || m.exposeMcpAgentTool('code_mode')) process.exit(1); }).catch(() => process.exit(1))"
 RUN pnpm --filter brc-relay --prod deploy --legacy /out
 
 FROM node:24-alpine
-ENV NODE_ENV=production PORT=3000 HOST=0.0.0.0 BRC_DB=/data/relay.sqlite BRC_MCP_TOOL_PROFILE=codemode
+ENV NODE_ENV=production PORT=3000 HOST=0.0.0.0 BRC_DB=/data/relay.sqlite BRC_MCP_TOOL_PROFILE=fast
 # Keep the original production UID/group and data-volume permissions unchanged.
 RUN addgroup -S rdp && adduser -S rdp -G rdp && mkdir -p /data && chown rdp:rdp /data
 WORKDIR /app

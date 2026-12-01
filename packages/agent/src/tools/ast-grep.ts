@@ -1,3 +1,4 @@
+import {nativeMode} from '../runtime/native-mode.js';
 /**
  * BRC tools backed by ast-grep (https://ast-grep.github.io), a structural (syntax-tree) code
  * search and rewrite tool:
@@ -95,7 +96,7 @@ let resolvedExe: { at: number; exe: AstGrepExe | null } | null = null;
 
 /** Locate ast-grep: installed BRC plugin first, then PATH. null when unavailable or disabled. */
 export function resolveAstGrep(): AstGrepExe | null {
-  if (resolvedExe && Date.now() - resolvedExe.at < RESOLVE_TTL_MS) return resolvedExe.exe;
+  if (!nativeMode() && resolvedExe && Date.now() - resolvedExe.at < RESOLVE_TTL_MS) return resolvedExe.exe;
   let exe: AstGrepExe | null = null;
   const rec = getPlugin('ast-grep');
   if (!rec || rec.enabled) {
@@ -120,7 +121,7 @@ export function resolveAstGrep(): AstGrepExe | null {
       }
     }
   }
-  resolvedExe = { at: Date.now(), exe };
+  if(!nativeMode())resolvedExe = { at: Date.now(), exe };
   return exe;
 }
 
@@ -517,11 +518,13 @@ export async function handleAstRewrite(args: unknown): Promise<ServerResult> {
   let out=`${head}\n`;
   out+=a.dry_run
     ? `DRY RUN: ${prepared.totalEdits} replacement(s) in ${prepared.prepared.length} file(s). Nothing was written.\n`
-    : `APPLIED: ${prepared.totalEdits} replacement(s) in ${prepared.written.length} file(s) through guarded atomic writes.\n`;
+    : `APPLIED: ${prepared.totalEdits} replacement(s) in ${prepared.written.length} file(s) through ${nativeMode()?'direct native writes':'guarded atomic writes'}.\n`;
+  if(!nativeMode()){
   out+='Source SHA-256 snapshots (pass as expected_sha256_by_file to require exact version):\n';
   for(const item of prepared.prepared)
     out+=`  ${item.display}: ${item.beforeHash}\n`;
   out+='The preview protects exact matched bytes; never assume a multi-file write is a crash-atomic transaction.\n';
+  }else out+='Native rewrite validates matched text before direct writes. No rollback or atomic replacement.\n';
   out+='\n'+prepared.prepared.map(item=>item.diff).join('');
   return text(capOutput(out));
 }

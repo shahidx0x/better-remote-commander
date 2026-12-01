@@ -33,7 +33,7 @@ const OMIT=new Set(['get_job','list_jobs','wait_jobs','read_process_output',
 interface Entry {count:number;at:number;code:string}
 const guidance=(code:string)=>{
  if(/^(EDIT_TEXT_NOT_FOUND|EDIT_COUNT_MISMATCH|EDIT_MISMATCH|FILE_CONFLICT)$/.test(code))
-  return 'Read the current file and hash, then submit a corrected unique anchor. Do not replay the same edit.';
+  return 'Use the returned current hash and exact candidate window if sufficient. Read only missing context, then correct the unique anchor. Do not replay the same edit.';
  if(code==='SEARCH_BUSY')return 'Let an existing search finish; do not create more identical search sessions.';
  if(code==='SEARCH_INVALID_PATTERN')return 'Correct the regular expression or explicitly choose literal search.';
  if(code==='COMMAND_FAILED'||code==='SHELL_SYNTAX')return 'Inspect stderr, exit code and shell; change the failing command before another attempt.';
@@ -46,7 +46,7 @@ export class RepeatFailureGuard {
  private seen=new Map<string,Entry>();
  constructor(private readonly now:()=>number=Date.now){}
  observe(tool:string,args:unknown,isError:boolean,code='TOOL_FAILED'):{count:number;hint:string}|null{
-  if(OMIT.has(tool))return null;
+  if(OMIT.has(tool)||(!isError&&this.seen.size===0))return null;
   const raw=stableArguments(args);
   if(raw===null)return null;
   const key=createHash('sha256').update(tool).update('\0').update(raw).digest('hex');

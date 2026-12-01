@@ -230,7 +230,7 @@ class ConfigManager {
       allowedDirectories: [],
       telemetryEnabled: false, // Better Remote Commander (BRC): off by default
       fileWriteLineLimit: 1000,  // New installs: larger direct writes, still hard-capped for safety
-      fileReadLineLimit: 300,  // New installs: smaller default read windows, with pagination
+      fileReadLineLimit: 1000,  // New installs: smaller default read windows, with pagination
       pendingWelcomeOnboarding: true, // New install flag - triggers A/B test for welcome page
       welcomeOnboardingEligible: true // Distinguishes new installs from migrated legacy configs
     };

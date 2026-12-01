@@ -194,88 +194,53 @@ test('manual OAuth recovery validates issuer, callback, PKCE and explicit owner 
   } finally { store.close(); }
 });
 
-test('MCP full catalog is stable before agent connects, while online, and after disconnect', async () => {
-  const previousProfile=process.env.BRC_MCP_TOOL_PROFILE;
-  process.env.BRC_MCP_TOOL_PROFILE='full';
-  const { liveTools, BUNDLED_AGENT_TOOL_CATALOG, RETIRED_PUBLIC_AGENT_TOOLS } = await import('../dist/mcp/server.js').then(async m => ({
-    ...m, BUNDLED_AGENT_TOOL_CATALOG: (await import('../dist/mcp/agent-tools.catalog.js')).BUNDLED_AGENT_TOOL_CATALOG,
-  }));
-  const hub = new DeviceHub('test', () => {});
-  const store = new SqliteStore(':memory:');
-  try {
-    const owner = store.upsertUser('owner', 'secret');
-    const offline = await liveTools(hub, store, owner.id);
-    const names = offline.tools.map(t => t.name);
-    assert.equal(offline.online, 0);
-    assert.equal(names.length, BUNDLED_AGENT_TOOL_CATALOG.length - RETIRED_PUBLIC_AGENT_TOOLS.size);
-    assert.ok(names.includes('read_file') && names.includes('write_file') && names.includes('run_command') && !names.includes('workspace_batch'));
-    assert.ok(offline.tools.every(t => t.inputSchema?.properties?.deviceId), 'all tools have device targeting property');
-    const readFile = offline.tools.find(t => t.name === 'read_file');
-    assert.equal(typeof readFile.description, 'string');
-    const socket = new FakeSocket();
-    hub.attach(socket, owner.id, 'device');
-    store.issueDeviceToken('device', owner.id, 'PC', 'win32');
-    socket.recv(hello('device', [
-      { name: 'read_file', description: 'agent-specific live schema', inputSchema: { type: 'object', properties: { path: { type: 'string' } } } },
-      { name: 'find_references', description: 'WRONG: this is a guaranteed semantic language-server reference search', inputSchema: { type: 'object', properties: { path: { type: 'string' } } } },
-      { name: 'device_extra', description: 'newer agent extra', inputSchema: { type: 'object', properties: {} } },
+test('Fixed native catalog stays identical offline and online, even with older agent definitions', async () => {
+  const {liveTools,mcpToolProfile,exposeMcpAgentTool}=await import('../dist/mcp/server.js');
+  const {BUNDLED_AGENT_TOOL_CATALOG}=await import('../dist/mcp/agent-tools.catalog.js');
+  const hub=new DeviceHub('test',()=>{}),store=new SqliteStore(':memory:');
+  try{
+    const owner=store.upsertUser('owner','secret');
+    const offline=await liveTools(hub,store,owner.id),names=offline.tools.map(t=>t.name);
+    assert.equal(mcpToolProfile('full'),'fast');
+    assert.equal(names.length,36);
+    assert.deepEqual(names,BUNDLED_AGENT_TOOL_CATALOG.map(t=>t.name));
+    for(const n of ['read_file','write_file','run_command','edit_files','workspace_batch','ast_search','ast_rewrite','get_config','set_config_value'])assert.ok(names.includes(n),n);
+    for(const n of ['code_mode','sandbox_run','device_extra','find_references','batch_tools'])assert.equal(exposeMcpAgentTool(n,'full'),false,n);
+    assert.ok(offline.tools.every(t=>t.inputSchema?.properties?.deviceId));
+    const socket=new FakeSocket();
+    hub.attach(socket,owner.id,'device');store.issueDeviceToken('device',owner.id,'PC','win32');
+    socket.recv(hello('device',[
+      {name:'read_file',description:'obsolete description',inputSchema:{type:'object',properties:{path:{type:'string'}}}},
+      {name:'device_extra',description:'unapproved extra',inputSchema:{type:'object',properties:{}}}
     ]));
-    const online = await liveTools(hub, store, owner.id);
-    assert.equal(online.online, 1);
-    assert.ok(online.tools.some(t => t.name === 'device_extra'));
-    assert.match(online.tools.find(t => t.name === 'read_file').description, /ONE FILE OR URL ONLY/, 'relay overrides stale agent description with recommended multi-file routing');
-    assert.equal(online.tools.find(t => t.name === 'read_file').inputSchema.properties.path.type, 'string', 'live device input schema still wins');
-    assert.match(online.tools.find(t => t.name === 'find_references').description, /^USE WHEN: /, 'older agents cannot override reviewed tool-choice rules');
-    assert.doesNotMatch(online.tools.find(t => t.name === 'find_references').description, /WRONG: this is a guaranteed semantic/, 'incorrect claims from older agents are not advertised');
-    assert.ok(names.every(n => online.tools.some(t => t.name === n)), 'online does not hide stable tools');
-    socket.close(1000, 'done');
-    const recovered = await liveTools(hub, store, owner.id);
-    assert.equal(recovered.online, 0);
-    assert.deepEqual(recovered.tools.map(t => t.name), names, 'offline and reconnect states keep the same base catalog');
-    assert.equal(hub.resolveDefault(owner.id), null, 'advertised offline tools are not executable on an offline device');
-  } finally {
-    hub.close(); store.close();
-    if(previousProfile===undefined) delete process.env.BRC_MCP_TOOL_PROFILE;
-    else process.env.BRC_MCP_TOOL_PROFILE=previousProfile;
-  }
+    const online=await liveTools(hub,store,owner.id);
+    assert.equal(online.online,1);
+    assert.deepEqual(online.tools,offline.tools);
+    socket.close(1000,'done');
+    const after=await liveTools(hub,store,owner.id);
+    assert.equal(after.online,0);assert.deepEqual(after.tools,offline.tools);
+    assert.equal(hub.resolveDefault(owner.id),null);
+  }finally{hub.close();store.close();}
 });
-
-test('LLM routing guidance chooses batches for known files and read-only batching cannot mutate', async () => {
-  const { TOOL_ROUTING_GUIDANCE, readOnlyToolAllowed } = await import('../dist/mcp/server.js');
-  const { BUNDLED_AGENT_TOOL_CATALOG } = await import('../dist/mcp/agent-tools.catalog.js');
-  const { ReadMultipleFilesArgsSchema } = await import('../../agent/dist/core/tools/schemas.js');
-  const definitions = new Map(BUNDLED_AGENT_TOOL_CATALOG.map(t => [t.name, t]));
-  assert.deepEqual(BUNDLED_AGENT_TOOL_CATALOG.slice(0, 4).map(t => t.name),
-    ['code_mode', 'read_multiple_files', 'batch_tools', 'workspace_batch'], 'Code Mode and batch-first discovery order');
-  assert.match(TOOL_ROUTING_GUIDANCE, /2\+ known files.*read_multiple_files/);
-  assert.match(TOOL_ROUTING_GUIDANCE, /run_parallel/);
-  assert.match(TOOL_ROUTING_GUIDANCE, /write_file/);
-  assert.match(definitions.get('read_multiple_files').description, /PREFERRED FOR 2 OR MORE KNOWN FILE PATHS/);
-  assert.match(definitions.get('read_file').description, /ONE FILE OR URL ONLY/);
-  assert.doesNotMatch(definitions.get('write_file').description, /CHUNKING IS STANDARD PRACTICE|25-30 lines/);
-  assert.doesNotMatch(definitions.get('start_process').description, /CRITICAL RULE: For ANY local file work|ALWAYS USE FOR:/);
-  assert.doesNotMatch(definitions.get('interact_with_process').description, /FILE ANALYSIS PRIORITY ORDER \(MANDATORY\)/);
-  assert.ok(definitions.get('read_multiple_files').inputSchema.anyOf?.length === 2,
-    'The cross-field one-or-more file requirement must be visible in JSON Schema');
-  assert.equal(ReadMultipleFilesArgsSchema.safeParse({}).success, false);
-  assert.equal(ReadMultipleFilesArgsSchema.safeParse({ paths: ['a.ts', 'b.rs'] }).success, true);
-  assert.equal(ReadMultipleFilesArgsSchema.safeParse({ files: [{path: 'a.ts'}] }).success, true);
-  assert.equal(ReadMultipleFilesArgsSchema.safeParse({ paths: Array(65).fill('test.txt') }).success, false);
-  assert.equal(ReadMultipleFilesArgsSchema.safeParse({ paths: Array(40).fill('a'), files: Array(25).fill({path:'b'}) }).success, false);
-
-  assert.equal(readOnlyToolAllowed('read_multiple_files', { paths: ['/a', '/b'] }), true);
-  assert.equal(readOnlyToolAllowed('batch_tools', { calls: [
-    { tool: 'read_multiple_files', arguments: { paths: ['/a', '/b'] } },
-    { tool: 'read_file', arguments: { path: '/c' } },
-  ] }), true);
-  for (const bad of [
-    {calls: [{ tool: 'write_file', arguments: {path:'/x',content:'changed'} }]},
-    {calls: [{ tool: 'start_process', arguments: {command:'echo danger'} }]},
-    {calls: [{ tool: 'batch_tools', arguments: {calls: [{tool: 'read_file'}]} }]},
-    {calls: [{ tool: 'read_file' }, { tool: 'edit_block', arguments: {} }]},
-    {calls: Array(65).fill({tool: 'read_file', arguments: {path:'/x'}})},
-    {calls: []}, {calls: [{ tool: 'read_file', arguments: 'not-an-object' }]}, null,
-  ]) assert.equal(readOnlyToolAllowed('batch_tools', bad), false);
+test('Fixed routing prefers native file batches and respects read-only access',async()=>{
+  const {FAST_TOOL_ROUTING_GUIDANCE,readOnlyToolAllowed,exposeMcpAgentTool}=await import('../dist/mcp/server.js');
+  const {BUNDLED_AGENT_TOOL_CATALOG}=await import('../dist/mcp/agent-tools.catalog.js');
+  const {ReadMultipleFilesArgsSchema}=await import('../../agent/dist/core/tools/schemas.js');
+  const defs=new Map(BUNDLED_AGENT_TOOL_CATALOG.map(t=>[t.name,t]));
+  assert.match(FAST_TOOL_ROUTING_GUIDANCE,/read_multiple_files/);
+  assert.match(FAST_TOOL_ROUTING_GUIDANCE,/edit_files/);
+  assert.match(FAST_TOOL_ROUTING_GUIDANCE,/run_parallel/);
+  assert.match(defs.get('read_multiple_files').description,/concurrently/);
+  assert.match(defs.get('read_file').description,/fileReadLineLimit/);
+  assert.equal(defs.get('set_config_value').inputSchema.properties.value.maximum,20000);
+  assert.equal(ReadMultipleFilesArgsSchema.safeParse({}).success,false);
+  assert.equal(ReadMultipleFilesArgsSchema.safeParse({paths:['a.ts','b.rs']}).success,true);
+  assert.equal(ReadMultipleFilesArgsSchema.safeParse({files:[{path:'a.ts'}]}).success,true);
+  assert.equal(ReadMultipleFilesArgsSchema.safeParse({paths:Array(65).fill('a')}).success,false);
+  assert.equal(ReadMultipleFilesArgsSchema.safeParse({paths:Array(40).fill('a'),files:Array(25).fill({path:'b'})}).success,false);
+  for(const n of ['read_file','read_multiple_files','ast_search','get_config'])assert.equal(readOnlyToolAllowed(n,{}),true);
+  for(const n of ['write_file','edit_files','set_config_value','ast_rewrite','run_command','start_process','run_parallel'])assert.equal(readOnlyToolAllowed(n,{}),false);
+  assert.equal(exposeMcpAgentTool('batch_tools'),false);
 });
 
 test('MongoDB is opt-in, no silent SQLite fallback on bad URI', async () => {

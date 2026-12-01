@@ -175,7 +175,8 @@ test('deep reads from large variable-length files return exact lines',async()=>{
 test('rollback refuses to overwrite an external edit made during a failing batch',async()=>{
  const a=file('external-a.txt'),b=file('external-b.txt');await fs.writeFile(a,'old-a');await fs.writeFile(b,'old-b');
  const rename=fs.rename;
- fs.rename=async(from,to)=>{if(to===b&&String(from).includes('.brc-')){await fs.writeFile(a,'external-change');throw Object.assign(new Error('injected failure'),{code:'EIO'});}return rename(from,to);};
+ let firstCommitted;const first=new Promise(r=>{firstCommitted=r;});
+ fs.rename=async(from,to)=>{if(to===a&&String(from).includes('.brc-')){const value=await rename(from,to);firstCommitted();return value;}if(to===b&&String(from).includes('.brc-')){await first;await fs.writeFile(a,'external-change');throw Object.assign(new Error('injected failure'),{code:'EIO'});}return rename(from,to);};
  try{const r=await callTool('edit_files',{files:[edit(a,'old-a','new-a'),edit(b,'old-b','new-b')]});assert.equal(r.isError,true);assert.equal(r.structuredContent.requiresReview,true);assert.deepEqual(r.structuredContent.rollbackConflicts,[a]);assert.equal(await read(a),'external-change');}finally{fs.rename=rename;}
 });
 test('disabling disk logging still expires logs left by earlier runs',async()=>{

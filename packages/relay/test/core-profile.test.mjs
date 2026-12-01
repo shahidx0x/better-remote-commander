@@ -2,7 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {CODE_MODE_DISCOVERY_DESCRIPTION} from 'brc-shared';
 import {BUNDLED_AGENT_TOOL_CATALOG} from '../dist/mcp/agent-tools.catalog.js';
-import {liveTools,composeMcpToolList,exposeMcpAgentTool,mcpToolProfile,RETIRED_PUBLIC_AGENT_TOOLS,CODEMODE_MCP_AGENT_TOOLS,CORE_MCP_AGENT_TOOLS,FOCUSED_MCP_AGENT_TOOLS,CODEMODE_TOOL_ROUTING_GUIDANCE,CORE_TOOL_ROUTING_GUIDANCE,readOnlyToolAllowed} from '../dist/mcp/server.js';
+import {liveTools,composeMcpToolList,exposeMcpAgentTool,mcpToolProfile,RETIRED_PUBLIC_AGENT_TOOLS,CODEMODE_MCP_AGENT_TOOLS,CORE_MCP_AGENT_TOOLS,FOCUSED_MCP_AGENT_TOOLS,CODEMODE_TOOL_ROUTING_GUIDANCE,CORE_TOOL_ROUTING_GUIDANCE,readOnlyToolAllowed,FAST_MCP_AGENT_TOOLS,FAST_TOOL_ROUTING_GUIDANCE} from '../dist/mcp/server.js';
 
 test('retired overlapping tools are not advertised by ANY profile, but essential functions remain',async()=>{
  const before=process.env.BRC_MCP_TOOL_PROFILE;
@@ -12,8 +12,17 @@ test('retired overlapping tools are not advertised by ANY profile, but essential
  const known=new Set(BUNDLED_AGENT_TOOL_CATALOG.map(t=>t.name));
  try {
   delete process.env.BRC_MCP_TOOL_PROFILE;
-  assert.equal(mcpToolProfile(),'codemode');
-  assert.equal(mcpToolProfile('unrecognized'),'codemode');
+  assert.equal(mcpToolProfile(),'fast');
+  assert.equal(mcpToolProfile('unrecognized'),'fast');
+  const fast=(await liveTools(hub,store,account)).tools;
+  assert.equal(fast.length,FAST_MCP_AGENT_TOOLS.size);
+  for(const n of ['ast_search','ast_rewrite','workspace_batch','edit_files','write_file','start_search','read_multiple_files'])assert.ok(fast.some(t=>t.name===n),n);
+  assert.ok(fast.some(t=>t.name==='run_parallel'));
+  for(const n of ['code_mode','sandbox_run','context_pack','project_map'])assert.ok(!fast.some(t=>t.name===n),n);
+  assert.match(fast.find(t=>t.name==='edit_block').description,/No hashes or locks/);
+  assert.match(FAST_TOOL_ROUTING_GUIDANCE,/edits\[\]/);
+  assert.equal(readOnlyToolAllowed('workspace_batch',{}),false);
+  process.env.BRC_MCP_TOOL_PROFILE='codemode';
   assert.equal(BUNDLED_AGENT_TOOL_CATALOG.length,83,'Code Mode adds one new stable tool schema');
   assert.equal(RETIRED_PUBLIC_AGENT_TOOLS.size,19);
   for(const name of CORE_MCP_AGENT_TOOLS) assert.ok(known.has(name),'unknown core '+name);
@@ -99,7 +108,9 @@ test('retired overlapping tools are not advertised by ANY profile, but essential
 test('stale connected agents cannot erase current Code Mode onboarding',async()=>{
  const device={deviceId:'guidance-fixture',info:{platform:'win32'},tools:[{name:'code_mode',description:'old sequential description',inputSchema:{type:'object',properties:{source:{type:'string'}}}}]};
  const hub={list:()=>[device],get:()=>device},store={getDevice:async()=>({paused:false})};
+ const prior=process.env.BRC_MCP_TOOL_PROFILE;process.env.BRC_MCP_TOOL_PROFILE='codemode';
  const result=await liveTools(hub,store,'guidance-fixture-user');
+ if(prior===undefined)delete process.env.BRC_MCP_TOOL_PROFILE;else process.env.BRC_MCP_TOOL_PROFILE=prior;
  const tool=result.tools.find(t=>t.name==='code_mode');
  assert.equal(tool.description,CODE_MODE_DISCOVERY_DESCRIPTION);
  assert.equal(tool.inputSchema.properties.source.type,'string','live schemas remain authoritative');

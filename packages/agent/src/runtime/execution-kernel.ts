@@ -13,6 +13,7 @@ import {checkCancelled} from '../context.js';
 import {validatePath} from '../core/tools/filesystem.js';
 import {lockKey,withFileLocks} from './file-safety.js';
 import {beginMutationReceipt,settleMutationReceipt} from './operation-receipts.js';
+import {measureAsync} from './agent-performance.js';
 import type {ToolResult} from 'brc-shared';
 
 export type ExecutionOutcome = 'completed'|'failed'|'pending'|'uncertain';
@@ -89,7 +90,7 @@ export async function executeToolKernel(options:ExecutionOptions):Promise<ToolRe
   const run=async(canonicalPaths:string[]):Promise<ToolResult>=>{
     checkCancelled();
     const receipt=mutate&&options.recordReceipt
-      ?await beginMutationReceipt(options.callId,options.name,canonicalPaths)
+      ?await measureAsync('mutationReceiptBegin',()=>beginMutationReceipt(options.callId,options.name,canonicalPaths))
       :null;
     try{
       checkCancelled();
@@ -97,7 +98,7 @@ export async function executeToolKernel(options:ExecutionOptions):Promise<ToolRe
       const outcome=classifyExecution(result,options.kind);
       const receiptOutcome=outcome==='uncertain'||outcome==='pending'
         ?'uncertain':outcome==='failed'?'reported_failure':'returned_success';
-      const settledReceipt=await settleMutationReceipt(receipt,canonicalPaths,receiptOutcome,codeFrom(result));
+      const settledReceipt=receipt?await measureAsync('mutationReceiptSettle',()=>settleMutationReceipt(receipt,canonicalPaths,receiptOutcome,codeFrom(result))):null;
       return settledReceipt?{...result,_meta:{...result._meta,mutationReceipt:{
         id:settledReceipt.id,tool:settledReceipt.tool,outcome:settledReceipt.outcome,
         targets:settledReceipt.targets,before:settledReceipt.before??[],after:settledReceipt.after??[],
@@ -127,10 +128,13 @@ export async function executeToolKernel(options:ExecutionOptions):Promise<ToolRe
     for(let i=0;i<paths.length;i++){
       checkCancelled();
       const current=await validatePath(paths[i]);
-      if(await lockKey(current)!==await lockKey(checked[i]))
+      // Both paths are freshly canonicalized by validatePath. Re-resolving
+      // both again is redundant; normalize Windows case for identity.
+      const canonical=(p:string)=>process.platform==='win32'?p.toLowerCase():p;
+      if(canonical(current)!==canonical(checked[i]))
         throw new AgentError('PATH_CHANGED',
           'The resolved file target changed while waiting for its lock. No operation was executed; re-read the path and retry only after confirming the target.');
     }
     return run(checked);
-  });
+  },true);
 }
