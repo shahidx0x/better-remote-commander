@@ -223,6 +223,14 @@ export class ActivityLog {
     private finishedCalls = 0;
     private failedCalls = 0;
     private pendingCalls = 0;
+    private remoteReceived=0;
+    private remoteSettled=0;
+    private remoteFailed=0;
+    private remoteActive=0;
+    private remoteTotalMs=0;
+    private remoteIdleBetweenMs=0;
+    private remoteMaxIdleMs=0;
+    private remoteLastEnd:number|undefined;
     private lastTool: string | null = null;
     // Match Desktop Commander's remote-device tool-call console by default.
     // Legacy compact/detailed/verbose displays remain available as overrides.
@@ -377,10 +385,30 @@ export class ActivityLog {
             }
         }
     }
+    /** Count actual relay requests at the transport boundary, not nested jobs. */
+    remoteRequestStarted():number {
+        const now=performance.now();
+        if(!this.remoteActive&&this.remoteLastEnd!==undefined){
+            const gap=Math.max(0,now-this.remoteLastEnd);
+            this.remoteIdleBetweenMs+=gap;
+            this.remoteMaxIdleMs=Math.max(this.remoteMaxIdleMs,gap);
+        }
+        this.remoteReceived++;this.remoteActive++;
+        return now;
+    }
+    remoteRequestSettled(started:number,failed:boolean):void {
+        const now=performance.now();
+        this.remoteSettled++;this.remoteFailed+=Number(failed);
+        this.remoteActive=Math.max(0,this.remoteActive-1);
+        this.remoteTotalMs+=Math.max(0,now-started);
+        this.remoteLastEnd=now;
+    }
     /** O(1) safe diagnostic counters for the 30-second local heartbeat. */
     status() {
         return {mode:this.consoleMode,started:this.startedCalls,finished:this.finishedCalls,
             failed:this.failedCalls,pending:this.pendingCalls,lastTool:this.lastTool,
+            remote:{received:this.remoteReceived,settled:this.remoteSettled,failed:this.remoteFailed,active:this.remoteActive,
+                totalMs:Math.round(this.remoteTotalMs),idleBetweenMs:Math.round(this.remoteIdleBetweenMs),maxIdleMs:Math.round(this.remoteMaxIdleMs)},
             retainedBytes:this.eventsBytes+this.queuedBytes,
             historyBytes:this.eventsBytes,queueBytes:this.queuedBytes,
             maxRetainedBytes:MAX_ACTIVITY_LOG_BYTES,dropped:this.dropped,
@@ -426,6 +454,8 @@ export class ActivityLog {
         this.finishedCalls=0;
         this.failedCalls=0;
         this.pendingCalls=0;
+        this.remoteReceived=this.remoteSettled=this.remoteFailed=this.remoteActive=this.remoteTotalMs=this.remoteIdleBetweenMs=this.remoteMaxIdleMs=0;
+        this.remoteLastEnd=undefined;
         this.lastTool=null;
     }
 }

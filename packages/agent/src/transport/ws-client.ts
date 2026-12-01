@@ -1,4 +1,5 @@
 import {nativeMode} from '../runtime/native-mode.js';
+import {activity} from '../runtime/activity.js';
 import WebSocket from 'ws';
 import {randomUUID} from 'node:crypto';
 import {configManager} from '../core/config-manager.js';
@@ -132,16 +133,19 @@ export class WsClient {
  }
  private async handleCall(msg:CallMessage,ws:WebSocket,wireBytes:number):Promise<void>{
   if(typeof msg.id!=='string'||msg.id.length>100||typeof msg.tool!=='string'||!msg.args||typeof msg.args!=='object'||Array.isArray(msg.args))return;
+  const remoteStarted=activity.remoteRequestStarted();
   if(this.settingsPaused){
    this.send({type:'result',id:msg.id,result:failure(new AgentError('SETTINGS_OPEN','Local connection settings are open; this call was not executed.',true),msg.id)},ws);
+   activity.remoteRequestSettled(remoteStarted,true);
    return;
   }
   // Cover receipt lookup, queueing, execution and result delivery. Reserve
   // control separately so saturation cannot block ordinary cancellation.
   let release:()=>void;
   try{release=(['agent_status','cancel_operation','stop_search','force_terminate'].includes(msg.tool)?controlByteAdmission:inputByteAdmission).reserve(wireBytes*4+1024);}
-  catch(error){this.send({type:'result',id:msg.id,result:failure(error,msg.id)},ws);return;}
+  catch(error){this.send({type:'result',id:msg.id,result:failure(error,msg.id)},ws);activity.remoteRequestSettled(remoteStarted,true);return;}
   this.callsInFlight++;
+  let remoteFailed=true;
   try {
   const received=performance.now();let executionStarted=received;
   let connection=this.resultConnections.get(ws);if(!connection){connection=randomUUID();this.resultConnections.set(ws,connection);}
@@ -190,9 +194,9 @@ export class WsClient {
   const prepared=prepareEncodedResultFrame(msg.id,resultJson);
   if(!nativeMode()&&msg.durable===true)await this.spool.saveEncoded(msg.id,msg.tool,prepared.resultJson);
   // Never route an old connection's result onto a new connection.
-  if(this.ws===ws)this.send({type:'result',id:msg.id,result:out},ws,prepared);
+  if(this.ws===ws){this.send({type:'result',id:msg.id,result:out},ws,prepared);remoteFailed=!!out.isError||prepared.replaced;}
   else connectionHealth.record('result_dropped','STALE_CONNECTION',this.callsInFlight);
-  } finally {this.callsInFlight--;release();}
+  } finally {this.callsInFlight--;release();activity.remoteRequestSettled(remoteStarted,remoteFailed);}
  }
  private async probeResults(ws:WebSocket):Promise<void>{
   if(this.ws!==ws||!this.welcomed||ws.readyState!==WebSocket.OPEN||this.probing===ws)return;

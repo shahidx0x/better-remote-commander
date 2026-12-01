@@ -252,13 +252,13 @@ export const StartSearchArgsSchema = z.object({
   maxResults: z.number().optional(),
   includeHidden: z.boolean().optional().default(false),
   contextLines: z.number().optional().default(5),
-  includeSource: z.boolean().optional().default(true), // Content+wait: fresh bounded snippets and SHA-256 for top matching files.
+  includeSource: z.boolean().optional().default(true), // Ripgrep surrounding context only; no second read or hash.
   timeout_ms: z.number().optional(), // Match process naming convention
   earlyTermination: z.boolean().optional(), // Stop search early when exact filename match is found (default: true for files, false for content)
   literalSearch: z.boolean().optional().default(false), // Force literal string matching (-F flag) instead of regex
   // BRC: block until the search finishes (or maxResults / timeout is hit) and return
   // all results in one call — no get_more_search_results round trips needed.
-  wait: z.boolean().optional().default(false),
+  wait: z.boolean().optional(), // Omit for a quick initial wait and live continuation if necessary.
   // 'ui' marks widget-fired calls (e.g. markdown link-target search);
   // excluded from tool-call telemetry (see isUiOriginCall in server.ts).
   origin: z.enum(['ui', 'llm']).optional(),

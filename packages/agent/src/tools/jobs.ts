@@ -224,7 +224,7 @@ export const RunParallelArgsSchema = z.object({
   max_concurrency: z.number().int().min(1).max(MAX_LIGHTWEIGHT_PARALLELISM).optional().default(MAX_LIGHTWEIGHT_PARALLELISM),
   timeout_ms: z.number().int().min(1_000).max(MAX_WAIT_MS).optional().default(90_000)
     .describe('How long to wait for results. Calls still running then continue as background jobs.'),
-  output_chars: z.number().int().min(200).max(50_000).optional().default(4_000).describe('Max output characters shown per call.'),
+  output_chars: z.number().int().min(200).max(50_000).optional().describe('Optional per-action output limit. Omit to preserve bounded native source reads; command previews default to 4000 characters.'),
   retain_output: z.boolean().optional().describe('Opt in/out of bounded redacted diagnostic output for every call in the batch.'),
 });
 
@@ -831,12 +831,10 @@ export async function handleManagedRunCommand(args: unknown): Promise<ServerResu
   if(callerSignal?.aborted) abortBeforeHandoff();
   let timer: NodeJS.Timeout | undefined;
   try {
-    // Most pnpm lint/test/build checks here finish in ~4-5 seconds. Returning
-    // PENDING after only 1.8s forces needless additional AI tool calls.
-    // Keep non-package commands low-latency, and never hold near relay limits.
-    const quickWaitMs=/^(?:pnpm|npm|yarn|bun|cargo|dotnet)(?:\s|\.|$)/i.test(
-      a.command?.trim()??path.basename(a.program??''))?6000:1800;
-    await Promise.race([job.done!,new Promise<void>(resolve=>{timer=setTimeout(resolve,quickWaitMs);})]);
+    // Allow short commands to finish in one call, without extra model round trips.
+    // Respect a caller's shorter initial wait.
+    const quickWaitMs=8000; // Avoid another model round trip for ordinary 5-8 second checks.
+    await Promise.race([job.done!,new Promise<void>(resolve=>{timer=setTimeout(resolve,Math.min(a.timeout_ms,quickWaitMs));})]);
   } finally {
     if(timer)clearTimeout(timer);
     callerSignal?.removeEventListener('abort',abortBeforeHandoff);
@@ -865,10 +863,9 @@ export async function handleManagedRunCommand(args: unknown): Promise<ServerResu
   if(isFinished(job)&&result)return result;
   return {
     content:[{type:'text',text:'PENDING: command still running on local machine, not completed.\n'+detail(job,1200)+
-      '\nNEXT: get_job({id:"'+job.id+'"}), then wait_jobs({ids:["'+job.id+
-      '"],timeout_ms:5000}) until final status. Do not rerun the command or declare the AI task complete.'}],
+      '\nNEXT: wait_jobs({ids:["'+job.id+'"],timeout_ms:10000}) for completion and output. Use get_job only if you need extra output or an immediate snapshot. Do not rerun the command.'}],
     structuredContent:{pending:true,jobId:job.id,status:job.status,maxRuntimeMs:runtimeMs,
-      next:{tool:'get_job',args:{id:job.id}}}
+      next:{tool:'wait_jobs',args:{ids:[job.id],timeout_ms:10000}}}
   };
 }
 export async function handleSpawnJob(args: unknown): Promise<ServerResult> {
@@ -925,7 +922,7 @@ export async function handleSpawnJob(args: unknown): Promise<ServerResult> {
   }catch(error){settleReuse?.(false);throw error;}
   const pos = job.status === 'queued' ? ` (queued: ${MAX_CONCURRENT_JOBS} jobs run at once)` : '';
   const message=`Started job ${job.id}${job.label ? ` "${job.label}"` : ''}${job.group ? ` in group ${job.group}` : ''} with ${steps.length} step(s)${pos}.\nUse wait_jobs to collect the result.`;
-  return {content:[{type:'text',text:message}],structuredContent:{jobId:job.id,group:job.group??null,pending:true,status:job.status,next:{tool:'get_job',args:{id:job.id}}}};
+  return {content:[{type:'text',text:message}],structuredContent:{jobId:job.id,group:job.group??null,pending:true,status:job.status,next:{tool:'wait_jobs',args:{ids:[job.id],timeout_ms:10000}}}};
 }
 
 export async function handleWaitJobs(args: unknown): Promise<ServerResult> {
@@ -1092,15 +1089,51 @@ export async function handleRunParallel(args: unknown): Promise<ServerResult> {
       'Wait for existing jobs to finish and inspect list_jobs before submitting another batch.',
       {tool:'list_jobs',args:{limit:50}});
   const adaptive=adaptiveTaskConcurrency(a.calls,a.max_concurrency);
+  // Capture the native source result BEFORE the job-history preview discards its middle.
+  // This is request-local output, not a cache. A shared ceiling bounds concurrent captures.
+  const sourceTools=new Set(['read_file','read_multiple_files','start_search','get_more_search_results']);
+  const perActionBudget=Math.max(200,Math.floor((MAX_MCP_JOB_OUTPUT-16000)/a.calls.length));
+  const sourceBudget=Math.min(perActionBudget,a.output_chars??perActionBudget);
+  const sourceCaptures=new Map<number,{text:string;wrapperTruncated:boolean;metadata:Record<string,unknown>}>();
+  const calls=a.calls.map(c=>{
+    if(!('tool' in c)||!['read_file','read_multiple_files'].includes(c.tool))return c;
+    const args={...c.args} as Record<string,unknown>,limit=c.tool==='read_file'?128000:160000;
+    const requested=args.maxChars;
+    if(requested===undefined||(typeof requested==='number'&&Number.isInteger(requested)&&requested>=1000&&requested<=limit)){
+      // Let the native reader paginate contiguous lines instead of clipping its reply afterwards.
+      args.maxChars=Math.min(typeof requested==='number'?requested:c.tool==='read_file'?64000:128000,Math.max(1000,sourceBudget-1500));
+    }
+    return {...c,args};
+  });
   const group = `par-${Date.now().toString(36)}${randomBytes(3).toString('hex')}`;
-  const batch = a.calls.map((c, i) => createJob([c], {
+  const batch = calls.map((c, i) => createJob([c], {
     label: c.label ?? `#${i + 1} ${stepName(c)}`,
     group,
     groupConcurrency: adaptive.effective,
     retainOutput:a.retain_output,
   }));
   const capture=getCallContext()?.parallelResult;
-  if(capture)for(const [index,job]of batch.entries())job.captureResult=result=>capture(index,result as ToolResult);
+  for(const [index,job]of batch.entries()){
+    const step=calls[index],source='tool' in step&&sourceTools.has(step.tool);
+    if(!source&&!capture)continue;
+    job.captureResult=result=>{
+      if(source){
+        const body=(result.content??[]).map(c=>c.type==='text'?String(c.text??''):'[Non-text content: use the direct reader for media.]').join('\n');
+        const clipped=body.length>sourceBudget;
+        const boundary=clipped?body.lastIndexOf('\n',Math.max(0,sourceBudget-240)):-1;
+        const metadata:Record<string,unknown>={};
+        const sc=(result.structuredContent??{}) as Record<string,unknown>;
+        if(!clipped){
+          for(const k of ['read','batch','sessionId','returnedCount','totalMatches','isComplete','hasMoreResults','outputTruncated','next','stopReason','error'])if(sc[k]!==undefined)metadata[k]=sc[k];
+        }else if(typeof sc.sessionId==='string'){
+          metadata.sessionId=sc.sessionId;
+          metadata.next={tool:'get_more_search_results',args:{sessionId:sc.sessionId,offset:0,length:80}};
+        }
+        sourceCaptures.set(index,{text:clipped?body.slice(0,boundary>0?boundary:Math.max(0,sourceBudget-240))+'\n[Parallel response limit reached. Output is incomplete. Use the existing search session or read only the missing source ranges directly.]':body,wrapperTruncated:clipped,metadata});
+      }
+      capture?.(index,result as ToolResult);
+    };
+  }
   // Resolve dependency IDs after all jobs exist; indices were validated above.
   for(let i=0;i<batch.length;i++)
     batch[i].dependsOn=a.calls[i].depends_on.map(index=>batch[index].id);
@@ -1139,13 +1172,17 @@ export async function handleRunParallel(args: unknown): Promise<ServerResult> {
   const failed = finished.filter((j) => j.status !== 'succeeded');
   let s = `run_parallel: ${finished.length}/${batch.length} done${failed.length ? `, ${failed.length} failed` : ''}. concurrency=${adaptive.effective}/${adaptive.requested} pressure=${adaptive.pressure}.`;
   let shown=0;
-  for (const j of batch) {
+  const sourceResults:Record<string,unknown>[]=[];
+  for (const [index,j] of batch.entries()) {
     const r=j.results[0];
     let part='\n\n'+(isFinished(j)
       ? `=== ${j.label} -> ${j.status === 'succeeded' ? 'OK' : j.status.toUpperCase()} (${secs((j.endedAt ?? 0) - (j.startedAt ?? j.createdAt))}) jobId=${j.id}`
       : `=== ${j.label} -> STILL ${j.status.toUpperCase()} as background job ${j.id}`);
-    if(isFinished(j)&&r?.output)part+='\n'+clip(r.output,Math.min(a.output_chars,16000));
+    const source=sourceCaptures.get(index);
+    if(isFinished(j)&&source)part+='\n'+source.text;
+    else if(isFinished(j)&&r?.output)part+='\n'+clip(r.output,Math.min(a.output_chars??4000,16000,perActionBudget));
     if(s.length+part.length>MAX_MCP_JOB_OUTPUT-800)break;
+    if(source)sourceResults.push({index,jobId:j.id,wrapperTruncated:source.wrapperTruncated,...source.metadata});
     s+=part;shown++;
     if(isFinished(j))j.reported=true;
   }
@@ -1154,6 +1191,7 @@ export async function handleRunParallel(args: unknown): Promise<ServerResult> {
   if (finished.length < batch.length) s += `\n\nUnfinished calls keep running. Collect them with wait_jobs({"group":"${group}"}).`;
   return {content:[{type:'text',text:capJobReply(s)}],structuredContent:{group,jobIds:batch.map(j=>j.id),
     dependencies:a.calls.map(c=>c.depends_on),finished:finished.length,total:batch.length,
+    ...(sourceResults.length?{sourceResults}:{}),
     requestedConcurrency:adaptive.requested,effectiveConcurrency:adaptive.effective,
     workloadClasses:adaptive.classes,pressure:adaptive.pressure,
     failed:failed.length,failedJobIds:failed.map(j=>j.id),

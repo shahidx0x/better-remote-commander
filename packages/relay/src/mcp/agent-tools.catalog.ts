@@ -163,7 +163,7 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
   },
   {
     "name": "read_multiple_files",
-    "description": "Read multiple known files concurrently. Results identify each path, and a failure for one file does not stop all others.\n\nSupply paths for default ranges or files for individual ranges; both together may contain at most 64 entries. Omitted length uses fileReadLineLimit.\nCombined maxChars defaults to 128000, maximum 160000. Inspect per-file truncation and continue only missing ranges. Batch PDF reads are capped at two pages each; media share a bounded input budget.\nUse read_file for one file or a larger focused page. Reuse the successful results; do not repeat the entire batch if one entry failed.\n\nEXAMPLES (arguments):\n- {\"paths\":[\"D:/project/src/a.ts\",\"D:/project/src/b.ts\"]}\n- {\"files\":[{\"path\":\"D:/project/src/a.ts\",\"offset\":100,\"length\":80},{\"path\":\"D:/project/src/b.ts\",\"length\":120}],\"maxChars\":96000}",
+    "description": "Read multiple known files concurrently. Results identify each path, and a failure for one file does not stop all others.\n\nSupply paths for default ranges or files for individual ranges; both together may contain at most 64 entries. Omitted length uses fileReadLineLimit.\nCombined maxChars defaults to 128000, maximum 160000. Inspect per-file truncation and continue only missing ranges. Batch PDF reads are capped at two pages each; media share a bounded input budget.\nUse read_file for one file or a larger focused page. Call this native batch tool directly, not through run_parallel for routine file reading. Reuse the successful results; do not repeat the entire batch if one entry failed.\n\nEXAMPLES (arguments):\n- {\"paths\":[\"D:/project/src/a.ts\",\"D:/project/src/b.ts\"]}\n- {\"files\":[{\"path\":\"D:/project/src/a.ts\",\"offset\":100,\"length\":80},{\"path\":\"D:/project/src/b.ts\",\"length\":120}],\"maxChars\":96000}",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -359,7 +359,7 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
   },
   {
     "name": "start_search",
-    "description": "Find files by name or search inside files using ripgrep.\n\nSEARCH STRATEGY: searchType=files for package.json, config files and names/extensions. searchType=content for functions, comments, imports and strings. For code structures use ast_search. Regex is the default; literalSearch=true treats punctuation such as parentheses and backslashes as text.\nfilePattern narrows file types; ignoreCase defaults to true; includeHidden defaults to false. contextLines selects surrounding lines; includeSource requests available source context.\nwait=true returns a bounded short search in one call. wait=false starts a progressive search and returns a sessionId; continue with get_more_search_results. maxResults and timeout_ms bound work; earlyTermination can stop an exact filename match.\nCorrect an invalid regex or explicitly use literal matching when intended. Narrow overly broad results rather than repeating the same search. Reuse source already returned.\n\nEXAMPLES (arguments):\n- {\"path\":\"D:/project\",\"searchType\":\"files\",\"pattern\":\"package.json\",\"literalSearch\":true,\"wait\":true}\n- {\"path\":\"D:/project/src\",\"searchType\":\"content\",\"pattern\":\"toast.error(\",\"literalSearch\":true,\"filePattern\":\"*.tsx\",\"contextLines\":3,\"wait\":true,\"maxResults\":50}",
+    "description": "Find files by name or search inside files using ripgrep.\n\nSEARCH STRATEGY: searchType=files for package.json, config files and names/extensions. searchType=content for functions, comments, imports and strings. For code structures use ast_search. Regex is the default; literalSearch=true treats punctuation such as parentheses and backslashes as text.\nfilePattern narrows file types; ignoreCase defaults to true; includeHidden defaults to false. contextLines selects surrounding lines; includeSource requests available source context.\nOmit wait for a quick search: short searches finish in one response; longer searches return a live session after an initial wait of about 3 seconds. wait=true waits for completion/limit; wait=false returns progressive results promptly. Follow the returned session and offset; do not restart it. maxResults and timeout_ms bound work.\nCorrect an invalid regex or explicitly use literal matching when intended. For a known file or symbol, search only its relevant directory/file with a focused pattern. Combine related literal alternatives when suitable. Avoid broad repeated repository searches. Reuse source already returned; skip search if the edit location is known.\n\nEXAMPLES (arguments):\n- {\"path\":\"D:/project\",\"searchType\":\"files\",\"pattern\":\"package.json\",\"literalSearch\":true,\"wait\":true}\n- {\"path\":\"D:/project/src\",\"searchType\":\"content\",\"pattern\":\"toast.error(\",\"literalSearch\":true,\"filePattern\":\"*.tsx\",\"contextLines\":3,\"wait\":true,\"maxResults\":50}",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -406,7 +406,7 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
         "includeSource": {
           "type": "boolean",
           "default": true,
-          "description": "Include source context, default true."
+          "description": "Include ripgrep context by default; false suppresses default surrounding lines unless contextLines is explicit. No separate file reread."
         },
         "timeout_ms": {
           "type": "number",
@@ -423,8 +423,7 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
         },
         "wait": {
           "type": "boolean",
-          "default": false,
-          "description": "True for bounded completed results; false for progressive search."
+          "description": "Omit for automatic quick wait and continuation. True waits for completion or limit; false returns progressive results."
         },
         "origin": {
           "type": "string",
@@ -1244,7 +1243,7 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
   },
   {
     "name": "run_command",
-    "description": "Run a command on the selected device and return output and execution status.\n\nUse command for shell syntax or program plus args for direct executable invocation. cwd chooses working directory; shell selects an installed shell. Use syntax appropriate for Windows or Unix.\nShort commands return results; longer work may return a pending job ID. Use get_job or wait_jobs with that ID, not a repeated command. max_runtime_ms bounds the managed job lifetime; timeout_ms is the command time setting. maxOutputChars bounds output; raw requests unfiltered formatting.\nUse start_process for interactive sessions, run_parallel for independent commands. Inspect exit codes and uncertain side effects before retrying.\n\nEXAMPLES (arguments):\n- {\"command\":\"git status --short\",\"cwd\":\"D:/project\"}\n- {\"program\":\"node\",\"args\":[\"--version\"],\"cwd\":\"D:/project\"}",
+    "description": "Run a command on the selected device and return output and execution status.\n\nUse command for shell syntax or program plus args for direct executable invocation. cwd chooses working directory; shell selects an installed shell. Use syntax appropriate for Windows or Unix.\nShort commands return completed results, with an initial wait up to 8 seconds for remote managed commands. Longer work returns a live job ID. Follow wait_jobs directly; use get_job only for extra output or an immediate snapshot. Never repeat the original command merely because it is pending. max_runtime_ms bounds job lifetime; a shorter timeout_ms limits initial wait.\nUse start_process for interactive sessions, run_parallel for independent commands. Inspect exit codes and uncertain side effects before retrying.\n\nEXAMPLES (arguments):\n- {\"command\":\"git status --short\",\"cwd\":\"D:/project\"}\n- {\"program\":\"node\",\"args\":[\"--version\"],\"cwd\":\"D:/project\"}",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1632,7 +1631,7 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
   },
   {
     "name": "agent_status",
-    "description": "Inspect the live agent's operations, memory, connection and tool timings.\n\nUse for diagnosing pending or slow operations. Not a persistent history service and not a prerequisite for ordinary file calls.\n\nEXAMPLES (arguments):\n- {}",
+    "description": "Inspect the live agent's operations, memory, connection and tool timings.\n\nUse after a slow task to inspect actual remote request counts, elapsed and idle-between-request time, recent metadata-only timings, scheduler/admission waits and connection status. Nested operation totals are not remote request counts. No command text, file contents or disk history is added. Not a prerequisite for ordinary file calls.\n\nEXAMPLES (arguments):\n- {}",
     "inputSchema": {
       "type": "object",
       "properties": {},
@@ -2138,7 +2137,7 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
   },
   {
     "name": "run_parallel",
-    "description": "Execute independent native actions concurrently, with optional explicit dependencies.\n\ncalls[] contains 1-50 command or native-tool actions. depends_on contains earlier zero-based indices. A dependent action starts only after all prerequisites succeed; failed prerequisites skip dependent work.\nmax_concurrency selects 1-6 actions (default 6, adjusted to capacity). timeout_ms defaults to 90000, max 100000. Unfinished work continues as live jobs. Results remain associated with input order; output_chars bounds each result.\nUse read_multiple_files for known reads, edit_files/workspace_batch for ordinary multi-file edits. Use run_parallel when independent mixed tools or commands actually benefit. Never overlap writes to the same path. Inspect statuses before repeating any failed or unfinished work.\n\nEXAMPLES (arguments):\n- {\"calls\":[{\"command\":\"git status --short\",\"cwd\":\"D:/project\"},{\"command\":\"node --version\",\"cwd\":\"D:/project\"}],\"max_concurrency\":2}\n- {\"calls\":[{\"tool\":\"edit_block\",\"args\":{\"file_path\":\"D:/project/src/a.ts\",\"old_string\":\"x = 1\",\"new_string\":\"x = 2\"}},{\"command\":\"pnpm test\",\"cwd\":\"D:/project\",\"depends_on\":[0]}],\"max_concurrency\":2}",
+    "description": "Execute independent native actions concurrently, with optional explicit dependencies.\n\ncalls[] contains 1-50 command or native-tool actions. depends_on contains earlier zero-based indices. A dependent action starts only after all prerequisites succeed; failed prerequisites skip dependent work.\nmax_concurrency selects 1-6 actions (default 6, adjusted to capacity). timeout_ms defaults to 90000, max 100000. Unfinished work continues as live jobs. Results remain associated with input order. Omit output_chars to preserve native read/search output within a shared response budget. Commands default to a 4000-character preview. Native source results include continuation metadata; no hidden head/tail clipping for fitting reads.\nPrefer direct read_multiple_files for known reads, edit_block for one file, edit_files/workspace_batch for ordinary multi-file edits. Do not wrap those dedicated batch tools just for parallelism. Use run_parallel only when independent mixed operations or commands benefit. Never overlap writes to the same path. Inspect statuses before repeating any failed or unfinished work.\n\nEXAMPLES (arguments):\n- {\"calls\":[{\"command\":\"git status --short\",\"cwd\":\"D:/project\"},{\"command\":\"node --version\",\"cwd\":\"D:/project\"}],\"max_concurrency\":2}\n- {\"calls\":[{\"tool\":\"edit_block\",\"args\":{\"file_path\":\"D:/project/src/a.ts\",\"old_string\":\"x = 1\",\"new_string\":\"x = 2\"}},{\"command\":\"pnpm test\",\"cwd\":\"D:/project\",\"depends_on\":[0]}],\"max_concurrency\":2}",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -2252,8 +2251,7 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
           "type": "integer",
           "minimum": 200,
           "maximum": 50000,
-          "default": 4000,
-          "description": "Per-action output chars, 200-50000, default 4000."
+          "description": "Optional per-action output limit, 200-50000. Omit for bounded complete native source pages; commands default to 4000 characters."
         }
       },
       "required": [

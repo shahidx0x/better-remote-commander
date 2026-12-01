@@ -8,7 +8,9 @@ import {countExact,buildExactReplacement} from '../runtime/exact-edit.js';
 import {recoverEditAnchor} from '../runtime/edit-recovery.js';
 import {AgentError,result,failure} from '../runtime/errors.js';
 import {checkCancelled,getCallContext} from '../context.js';
-import {operationStatus,cancelOperation} from '../runtime/operations.js';
+import {operationStatus,cancelOperation,schedulerAdmissionStatus} from '../runtime/operations.js';
+import {activity} from '../runtime/activity.js';
+import {commandCpuAdmission,searchIoAdmission} from '../runtime/resource-admission.js';
 import {lightweightConcurrencyLimit} from '../runtime/parallel-capacity.js';
 import {agentPerformanceStatus} from '../runtime/agent-performance.js';
 import {connectionHealth} from '../transport/connection-health.js';
@@ -55,7 +57,7 @@ async function editFiles(raw:unknown):Promise<ToolResult>{
 }
 export const CODING_TOOL_HANDLERS:Record<string,(a:Record<string,unknown>)=>Promise<ToolResult>>={
  edit_files:editFiles,
- agent_status:async()=>result({mode:'native',operations:operationStatus(),memory:process.memoryUsage(),performance:agentPerformanceStatus(),transport:connectionHealth.snapshot(),persistentWorkflow:false}),
+ agent_status:async()=>result({mode:'native',operations:operationStatus(),memory:process.memoryUsage(),performance:agentPerformanceStatus(),scheduler:schedulerAdmissionStatus(),admission:{commands:commandCpuAdmission.status(),search:searchIoAdmission.status()},remoteRequests:activity.status().remote,recentToolTimings:activity.recent().filter(e=>e.tool&&e.phase&&e.phase!=='START').slice(-50).map(e=>({time:e.timestamp,tool:e.tool,status:e.phase,ms:e.ms,code:e.code})),transport:connectionHealth.snapshot(),persistentWorkflow:false}),
  cancel_operation:async raw=>{const a=CancelSchema.parse(raw);return result({callId:a.callId,cancelRequested:cancelOperation(a.callId)});}
 };
 export function buildCodingToolDefinitions():ToolDefinition[]{

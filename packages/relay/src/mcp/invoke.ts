@@ -42,7 +42,7 @@ export async function invokeTool(
  opts:{timeoutMs?:number;signal?:AbortSignal;journal?:OperationJournal;readOnly?:boolean;crossRelay?:CrossRelayCoordinator;fastFileIO?:boolean}={}
 ):Promise<InvokeOutcome>{
  const args={...(rawArgs??{})};
- if(opts.fastFileIO===true&&tool==='start_search'&&args.wait===undefined)args.wait=true;
+ const invocationStarted=performance.now(); // Includes live permission/device lookup.
  const requested=typeof args.deviceId==='string'&&args.deviceId?args.deviceId:undefined;
  const requestedOperationId=args.operationId;
  delete args.deviceId;
@@ -91,6 +91,7 @@ export async function invokeTool(
  if(!local&&Buffer.byteLength(JSON.stringify(args),'utf8')>1024*1024)
   return {ok:false,status:413,message:'REMOTE_ARGS_TOO_LARGE: use a local device connection or split the request before retrying. Nothing was dispatched.'};
  const started=Date.now();
+ const relayPreDispatchMs=Math.round(performance.now()-invocationStarted);
  // Existing safe reads can be reissued as fresh reads. Avoid journaling them
  // by default to reduce database writes and metadata quota consumption.
  // A caller-provided operationId explicitly opts that read into recovery.
@@ -148,7 +149,7 @@ export async function invokeTool(
    await journal.settle(receipt.row,result):undefined;
   // This ACK proves relay persistence only, never host/UI delivery.
   if(receipt&&durable?.resultStored)hub.acknowledgeResult?.(deviceId,receipt.id,true);
-  result._meta={...result._meta,auditPersisted:false,activityStorage:'memory-only',
+  result._meta={...result._meta,relayPreDispatchMs,auditPersisted:false,activityStorage:'memory-only',
    ...(liveFile?{recoveryMode:'live-only',automaticRetry:false}:{}),
    ...(receipt?{operationId:receipt.id,relayJournalSettled:durable?.durable??false,
     recoverableResult:durable?.resultStored??false}:{})};

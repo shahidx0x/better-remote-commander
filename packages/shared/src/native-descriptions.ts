@@ -81,7 +81,7 @@ const DOCS:Record<string,ToolDoc>={
     "details": [
       "Supply paths for default ranges or files for individual ranges; both together may contain at most 64 entries. Omitted length uses fileReadLineLimit.",
       "Combined maxChars defaults to 128000, maximum 160000. Inspect per-file truncation and continue only missing ranges. Batch PDF reads are capped at two pages each; media share a bounded input budget.",
-      "Use read_file for one file or a larger focused page. Reuse the successful results; do not repeat the entire batch if one entry failed."
+      "Use read_file for one file or a larger focused page. Call this native batch tool directly, not through run_parallel for routine file reading. Reuse the successful results; do not repeat the entire batch if one entry failed."
     ],
     "params": {
       "paths": "Known absolute file paths, read using configured defaults.",
@@ -377,8 +377,8 @@ const DOCS:Record<string,ToolDoc>={
     "details": [
       "SEARCH STRATEGY: searchType=files for package.json, config files and names/extensions. searchType=content for functions, comments, imports and strings. For code structures use ast_search. Regex is the default; literalSearch=true treats punctuation such as parentheses and backslashes as text.",
       "filePattern narrows file types; ignoreCase defaults to true; includeHidden defaults to false. contextLines selects surrounding lines; includeSource requests available source context.",
-      "wait=true returns a bounded short search in one call. wait=false starts a progressive search and returns a sessionId; continue with get_more_search_results. maxResults and timeout_ms bound work; earlyTermination can stop an exact filename match.",
-      "Correct an invalid regex or explicitly use literal matching when intended. Narrow overly broad results rather than repeating the same search. Reuse source already returned."
+      "Omit wait for a quick search: short searches finish in one response; longer searches return a live session after an initial wait of about 3 seconds. wait=true waits for completion/limit; wait=false returns progressive results promptly. Follow the returned session and offset; do not restart it. maxResults and timeout_ms bound work.",
+      "Correct an invalid regex or explicitly use literal matching when intended. For a known file or symbol, search only its relevant directory/file with a focused pattern. Combine related literal alternatives when suitable. Avoid broad repeated repository searches. Reuse source already returned; skip search if the edit location is known."
     ],
     "params": {
       "path": "Absolute allowed search root.",
@@ -389,11 +389,11 @@ const DOCS:Record<string,ToolDoc>={
       "maxResults": "Maximum matches to collect.",
       "includeHidden": "Include hidden paths, default false.",
       "contextLines": "Surrounding content lines, default 5.",
-      "includeSource": "Include source context, default true.",
+      "includeSource": "Include ripgrep context by default; false suppresses default surrounding lines unless contextLines is explicit. No separate file reread.",
       "timeout_ms": "Search time budget in milliseconds.",
       "earlyTermination": "Stop early on an exact filename match when appropriate.",
       "literalSearch": "Treat pattern as literal text, default false.",
-      "wait": "True for bounded completed results; false for progressive search.",
+      "wait": "Omit for automatic quick wait and continuation. True waits for completion or limit; false returns progressive results.",
       "origin": "Optional caller-origin metadata."
     },
     "examples": [
@@ -523,7 +523,7 @@ const DOCS:Record<string,ToolDoc>={
     "purpose": "Run a command on the selected device and return output and execution status.",
     "details": [
       "Use command for shell syntax or program plus args for direct executable invocation. cwd chooses working directory; shell selects an installed shell. Use syntax appropriate for Windows or Unix.",
-      "Short commands return results; longer work may return a pending job ID. Use get_job or wait_jobs with that ID, not a repeated command. max_runtime_ms bounds the managed job lifetime; timeout_ms is the command time setting. maxOutputChars bounds output; raw requests unfiltered formatting.",
+      "Short commands return completed results, with an initial wait up to 8 seconds for remote managed commands. Longer work returns a live job ID. Follow wait_jobs directly; use get_job only for extra output or an immediate snapshot. Never repeat the original command merely because it is pending. max_runtime_ms bounds job lifetime; a shorter timeout_ms limits initial wait.",
       "Use start_process for interactive sessions, run_parallel for independent commands. Inspect exit codes and uncertain side effects before retrying."
     ],
     "params": {
@@ -703,7 +703,7 @@ const DOCS:Record<string,ToolDoc>={
   "agent_status": {
     "purpose": "Inspect the live agent's operations, memory, connection and tool timings.",
     "details": [
-      "Use for diagnosing pending or slow operations. Not a persistent history service and not a prerequisite for ordinary file calls."
+      "Use after a slow task to inspect actual remote request counts, elapsed and idle-between-request time, recent metadata-only timings, scheduler/admission waits and connection status. Nested operation totals are not remote request counts. No command text, file contents or disk history is added. Not a prerequisite for ordinary file calls."
     ],
     "params": {},
     "examples": [
@@ -836,8 +836,8 @@ const DOCS:Record<string,ToolDoc>={
     "purpose": "Execute independent native actions concurrently, with optional explicit dependencies.",
     "details": [
       "calls[] contains 1-50 command or native-tool actions. depends_on contains earlier zero-based indices. A dependent action starts only after all prerequisites succeed; failed prerequisites skip dependent work.",
-      "max_concurrency selects 1-6 actions (default 6, adjusted to capacity). timeout_ms defaults to 90000, max 100000. Unfinished work continues as live jobs. Results remain associated with input order; output_chars bounds each result.",
-      "Use read_multiple_files for known reads, edit_files/workspace_batch for ordinary multi-file edits. Use run_parallel when independent mixed tools or commands actually benefit. Never overlap writes to the same path. Inspect statuses before repeating any failed or unfinished work."
+      "max_concurrency selects 1-6 actions (default 6, adjusted to capacity). timeout_ms defaults to 90000, max 100000. Unfinished work continues as live jobs. Results remain associated with input order. Omit output_chars to preserve native read/search output within a shared response budget. Commands default to a 4000-character preview. Native source results include continuation metadata; no hidden head/tail clipping for fitting reads.",
+      "Prefer direct read_multiple_files for known reads, edit_block for one file, edit_files/workspace_batch for ordinary multi-file edits. Do not wrap those dedicated batch tools just for parallelism. Use run_parallel only when independent mixed operations or commands benefit. Never overlap writes to the same path. Inspect statuses before repeating any failed or unfinished work."
     ],
     "params": {
       "calls": "1-50 command or native-tool actions.",
@@ -853,7 +853,7 @@ const DOCS:Record<string,ToolDoc>={
       "calls.depends_on": "Earlier zero-based indices that must succeed.",
       "max_concurrency": "Parallel capacity, 1-6, default 6.",
       "timeout_ms": "Wait limit, 1000-100000 ms, default 90000.",
-      "output_chars": "Per-action output chars, 200-50000, default 4000."
+      "output_chars": "Optional per-action output limit, 200-50000. Omit for bounded complete native source pages; commands default to 4000 characters."
     },
     "examples": [
       {

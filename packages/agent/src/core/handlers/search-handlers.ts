@@ -9,7 +9,6 @@ import { ServerResult } from '../types.js';
 import { capture } from '../utils/capture.js';
 import { structuredSearchFailure, searchErrorCode } from '../../runtime/search-diagnostics.js';
 import { AgentError } from '../../runtime/errors.js';
-import {hydrateSearchSources} from '../../runtime/search-source-context.js';
 
 /**
  * Handle start_search command
@@ -21,13 +20,14 @@ export async function handleStartSearch(args: unknown): Promise<ServerResult> {
       'Invalid start_search arguments: '+parsed.error.message.slice(0,1000)),'validate') as ServerResult;
   }
 
-  if (parsed.data.wait) {
-    // A model often sends punctuation as a literal search without realizing
-    // ripgrep treats it as regex. Retry only malformed *implicit* regexes as
-    // exact literals: a read-only, bounded second search, never a mutation.
-    const raw=args&&typeof args==='object'&&!Array.isArray(args)
-      ?args as Record<string,unknown>:{};
-    return runBlockingSearch(parsed.data,!Object.prototype.hasOwnProperty.call(raw,'literalSearch'));
+  const raw=args&&typeof args==='object'&&!Array.isArray(args)?args as Record<string,unknown>:{};
+  // Native ripgrep already returns surrounding lines. Never reread/hash files
+  // merely to duplicate those snippets. Explicit contextLines takes precedence.
+  if(parsed.data.includeSource===false&&!Object.prototype.hasOwnProperty.call(raw,'contextLines'))parsed.data.contextLines=0;
+  if(parsed.data.wait!==false){
+    // Omitted wait: finish short searches in one response, hand off slow ones
+    // without killing or restarting them. Explicit true retains blocking mode.
+    return runBlockingSearch(parsed.data,!Object.prototype.hasOwnProperty.call(raw,'literalSearch'),parsed.data.wait===true?undefined:3000);
   }
 
   try {
@@ -122,9 +122,9 @@ const WAIT_POLL_MS = 250; // upper bound; waitForActivity wakes earlier on outpu
 
 type StartSearchArgs = ReturnType<typeof StartSearchArgsSchema.parse>;
 
-async function runBlockingSearch(args: StartSearchArgs,allowLiteralFallback=false): Promise<ServerResult> {
+async function runBlockingSearch(args: StartSearchArgs,allowLiteralFallback=false,initialWaitMs?:number): Promise<ServerResult> {
   const retryMalformedRegex=async ():Promise<ServerResult>=>{
-    const corrected=await runBlockingSearch({...args,literalSearch:true},false);
+    const corrected=await runBlockingSearch({...args,literalSearch:true},false,initialWaitMs);
     if(corrected.isError)return corrected;
     return {...corrected,
       content:[{type:'text' as const,text:'[BRC] Invalid implicit regex; searched exact literal text instead (no syntax guessing or data mutation).\n'+
@@ -134,6 +134,7 @@ async function runBlockingSearch(args: StartSearchArgs,allowLiteralFallback=fals
   };
   const timeoutMs = Math.min(Math.max(args.timeout_ms ?? WAIT_DEFAULT_TIMEOUT_MS, 1_000), WAIT_MAX_TIMEOUT_MS);
   const deadline = Date.now() + timeoutMs; // includes time waiting for a free worker
+  const handoffDeadline=initialWaitMs===undefined?Infinity:Date.now()+initialWaitMs;
   const cap = Math.max(1, args.maxResults ?? WAIT_DEFAULT_MAX_RESULTS);
   const isContent = args.searchType === 'content';
 
@@ -167,7 +168,7 @@ async function runBlockingSearch(args: StartSearchArgs,allowLiteralFallback=fals
     return structuredSearchFailure(error,'start') as ServerResult;
   }
 
-  let stoppedReason: 'complete' | 'cap' | 'timeout' = 'complete';
+  let stoppedReason: 'complete' | 'cap' | 'timeout' | 'handoff' = 'complete';
   try {
     for (;;) {
       checkCancelled();
@@ -175,7 +176,8 @@ async function runBlockingSearch(args: StartSearchArgs,allowLiteralFallback=fals
       if (s.isComplete) { stoppedReason = 'complete'; break; }
       if (s.totalMatches >= cap) { stoppedReason = 'cap'; break; }
       if (Date.now() >= deadline) { stoppedReason = 'timeout'; break; }
-      await searchManager.waitForActivity(sessionId, Math.min(WAIT_POLL_MS, Math.max(1, deadline - Date.now())));
+      if(Date.now()>=handoffDeadline){stoppedReason='handoff';break;}
+      await searchManager.waitForActivity(sessionId,Math.min(WAIT_POLL_MS,Math.max(1,Math.min(deadline,handoffDeadline)-Date.now())));
     }
   } catch (error) {
     // A cancelled/failed blocking request must release its ripgrep process.
@@ -183,7 +185,7 @@ async function runBlockingSearch(args: StartSearchArgs,allowLiteralFallback=fals
     searchManager.releaseSearch(sessionId);
     throw error;
   }
-  if (stoppedReason !== 'complete') searchManager.releaseSearch(sessionId);
+  if(stoppedReason==='cap'||stoppedReason==='timeout')searchManager.releaseSearch(sessionId);
 
   const all = searchManager.readSearchResults(sessionId, 0, Number.MAX_SAFE_INTEGER);
   if (all.stopReason === 'limit') stoppedReason = 'cap';
@@ -227,30 +229,16 @@ async function runBlockingSearch(args: StartSearchArgs,allowLiteralFallback=fals
   if (all.stopReason === 'output_limit') header += ' [output limit reached; narrow the query]';
   if (all.wasIncomplete && !all.stopReason) header += ` — some paths were inaccessible`;
 
-  const hasMoreResults=truncated || returnedCount<all.results.length;
+  const hasMoreResults=!all.isComplete||truncated||returnedCount<all.results.length;
+  if(!all.isComplete)header+=' ? search still running; reuse this session, do not start it again.';
   if(hasMoreResults)header += '\nMORE SEARCH RESULTS: use get_more_search_results with sessionId='+sessionId+
     ' offset='+returnedCount+' length=80; no new search is necessary.';
-  const body = lines.length ? lines.join('\n') : 'No matches found.';
-  // Reuse this completed search's matches; no second ripgrep process.
-  // This saves a separate read_code_file call for the common "where is this code?" task.
-  const sourceContext = isContent&&args.includeSource?
-    await hydrateSearchSources(args.path,all.results).catch(()=>null):null;
-  const sourceTextRaw=sourceContext?.files.length? '\n\nFRESH SOURCE SNIPPETS (1-based lines, verified full-file hashes):\n'+
-    sourceContext.files.map(f=>f.status==='fresh'?
-      f.path+' sha256='+f.sourceSha256+' lines '+f.startLine+'-'+f.endLine+'\n'+(f.text??''):
-      f.path+' ['+f.status+': use read_code_file]').join('\n\n'):'';
-  // Preserve the original bounded search text budget even when fresh snippets
-  // are appended. The underlying search session remains available for paging.
-  const availableSourceChars=Math.max(0,48_000-header.slice(0,2000).length-body.length-4);
-  const sourceText=sourceTextRaw.slice(0,availableSourceChars);
-  return { content: [{ type: "text", text: `${header.slice(0,2000)}\n\n${body}${sourceText}` }],
+  const body=lines.length?lines.join('\n'):all.isComplete?'No matches found.':'No matches yet; search is still running.';
+  return {content:[{type:'text',text:header.slice(0,2000)+'\n\n'+body}],
     structuredContent:{sessionId,totalMatches:all.totalMatches,returnedCount,
-      ...(sourceContext?{sourceContext}:{}) ,
-      isComplete:all.isComplete,hasMoreResults,outputTruncated:truncated||sourceText.length<sourceTextRaw.length,
-      stopReason:all.stopReason,wasIncomplete:all.wasIncomplete,
-      ...(hasMoreResults?{next:{tool:'get_more_search_results',
-        args:{sessionId,offset:returnedCount,length:80}}}:{})}
-  };
+      isComplete:all.isComplete,hasMoreResults,outputTruncated:truncated,
+      stopReason:all.stopReason??(stoppedReason==='handoff'?'initial_wait':undefined),wasIncomplete:all.wasIncomplete,
+      ...(hasMoreResults?{next:{tool:'get_more_search_results',args:{sessionId,offset:returnedCount,length:80}}}:{})}};
 }
 
 /**

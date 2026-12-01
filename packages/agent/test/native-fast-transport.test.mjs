@@ -53,6 +53,27 @@ test('native fast profile: real MCP reads, grouped direct writes and AST-grep',{
   ok(await tool('set_config_value',{key:'fileReadLineLimit',value:2500}));
   const largeRead=ok(await tool('read_file',{path:limitPath}));assert.equal(largeRead.structuredContent.read.returnedLines,2500);
   const batchRead=ok(await tool('read_multiple_files',{paths:[limitPath]}));assert.ok(batchRead.content.some(c=>c.text?.includes('line 2499')));
+  // Regression: a successful read embedded in parallel execution must not
+  // lose its middle to the old 16k history/4k response preview limits.
+  const beforeRemote=ok(await tool('agent_status',{})).structuredContent.remoteRequests;
+  const wrapped=ok(await tool('run_parallel',{calls:[{tool:'read_multiple_files',args:{paths:[limitPath]}},{tool:'read_file',args:{path:limitPath,offset:5,length:10}}]}));
+  const wrappedText=wrapped.content.map(c=>c.text??'').join('\n');
+  assert.ok(wrappedText.includes(limitText),'Complete native source text must survive the parallel wrapper');
+  assert.equal(wrapped.structuredContent.sourceResults.length,2);
+  assert.equal(wrapped.structuredContent.sourceResults[0].wrapperTruncated,false);
+  assert.equal(wrapped.structuredContent.sourceResults[0].batch.truncated,false);
+  const afterRemote=ok(await tool('agent_status',{})).structuredContent.remoteRequests;
+  assert.equal(afterRemote.received-beforeRemote.received,2,'Two outer requests, not nested read operations');
+  assert.equal(afterRemote.settled-beforeRemote.settled,2);
+  const bounded=ok(await tool('run_parallel',{calls:[{tool:'read_file',args:{path:limitPath}}],output_chars:2000}));
+  const boundedSource=bounded.structuredContent.sourceResults[0];
+  assert.equal(boundedSource.wrapperTruncated,false);
+  assert.equal(boundedSource.read.outputTruncated,true);
+  assert.ok(boundedSource.read.next.args.offset>0);
+  const nextPage=ok(await tool(boundedSource.read.next.tool,boundedSource.read.next.args));
+  assert.ok(nextPage.content.some(c=>c.text?.includes('line '+boundedSource.read.next.args.offset)));
+  console.log('PARALLEL_READ_BENCH '+JSON.stringify({nativeSourceChars:limitText.length,wrappedTextChars:wrappedText.length,wholeSourcePreserved:true,wrapperTruncated:false,remoteRequestsPerParallelCall:1,nestedActions:2}));
+
   ok(await tool('set_config_value',{key:'fileWriteLineLimit',value:2}));
   const writePath=path.join(project,'write-limit.txt');
   const rejectedWrite=await tool('write_file',{path:writePath,mode:'rewrite',content:'a\nb\nc'});assert.equal(rejectedWrite.isError,true);
@@ -60,7 +81,7 @@ test('native fast profile: real MCP reads, grouped direct writes and AST-grep',{
   ok(await tool('set_config_value',{key:'fileWriteLineLimit',value:3000}));
   ok(await tool('write_file',{path:writePath,mode:'rewrite',content:limitText}));assert.equal(await fs.readFile(writePath,'utf8'),limitText);
   const denied=await tool('set_config_value',{key:'allowedDirectories',value:[]});assert.equal(denied.isError,true);
- 
+
   assert.equal(d.tools.find(t=>t.name==='edit_block').inputSchema.properties.expected_sha256,undefined);
   assert.equal(d.tools.find(t=>t.name==='edit_block').inputSchema.properties.operationId,undefined);
   for(const name of ['ast_search','ast_rewrite','edit_block','edit_files','workspace_batch','read_multiple_files'])assert.ok(names.includes(name),name);
@@ -90,7 +111,23 @@ test('native fast profile: real MCP reads, grouped direct writes and AST-grep',{
   for(const file of files)assert.equal(await fs.readFile(path.join(project,file),'utf8'),'const value = 3;\n');
   const invalid=await tool('edit_files',{files:[{path:path.join(project,files[0]),edits:[{old_string:'value = 3',new_string:'value = 4'}]},{path:path.join(project,files[1]),edits:[{old_string:'nonexistent exact anchor',new_string:'value = 4'}]}]});
   assert.equal(invalid.isError,true);assert.equal(await fs.readFile(path.join(project,files[0]),'utf8'),'const value = 3;\n');
-  const record=ok(await tool('agent_status',{}));assert.equal(record.structuredContent.persistentWorkflow,false);
+  const search=ok(await tool('start_search',{path:project,pattern:'const value',searchType:'content',literalSearch:true,maxResults:30}));
+  assert.equal(search.structuredContent.isComplete,true);
+  assert.equal(search.structuredContent.sourceContext,undefined);
+  assert.equal(typeof search._meta.relayPreDispatchMs,'number');
+  const cmdStart=performance.now();
+  const cmd=ok(await tool('run_command',{program:process.execPath,args:['-e','setTimeout(()=>console.log("SHORT_COMMAND_OK"),5500)'],cwd:project,timeout_ms:10000}));
+  assert.equal(cmd.structuredContent?.pending??false,false);
+  assert.match(cmd.content.map(c=>c.text??'').join('\n'),/SHORT_COMMAND_OK/);
+  console.log('SHORT_COMMAND_BENCH '+JSON.stringify({wallMs:Math.round(performance.now()-cmdStart),agentMs:cmd._meta.agentTotalMs,relayMs:cmd._meta.relayDurationMs,preDispatchMs:cmd._meta.relayPreDispatchMs,pending:false}));
+  const pending=ok(await tool('run_command',{program:process.execPath,args:['-e','setTimeout(()=>console.log("FOLLOWUP_OK"),1000)'],cwd:project,timeout_ms:100}));
+  assert.equal(pending.structuredContent.pending,true);
+  assert.equal(pending.structuredContent.next.tool,'wait_jobs');
+  const settled=ok(await tool('wait_jobs',{ids:[pending.structuredContent.jobId],timeout_ms:10000}));
+  assert.match(settled.content.map(c=>c.text??'').join('\n'),/FOLLOWUP_OK/);
+    const record=ok(await tool('agent_status',{}));assert.equal(record.structuredContent.persistentWorkflow,false);
+  assert.ok(record.structuredContent.recentToolTimings.some(t=>t.tool==='run_command'));
+  assert.equal(typeof record.structuredContent.scheduler.maxQueueWaitMs,'number');
   const rejected=await tool('edit_block',{file_path:path.join(project,files[0]),old_string:'value = 3',new_string:'value = 4',operationId:randomUUID()});assert.equal(rejected.isError,true);
   assert.equal(await fs.readFile(path.join(project,files[0]),'utf8'),'const value = 3;\n');
   console.log('FAST_MCP_BENCH '+JSON.stringify({catalog:names.length,nativeSourceChars:large.length,individualCalls:16,individualMs:Math.round(individualMs),batchCalls:1,batchMs:Math.round(batchMs),speedup:Number((individualMs/batchMs).toFixed(2)),liveOnly:true,persistentWorkflow:false}));
