@@ -12,7 +12,7 @@ import type { RelayStore } from '../store/types.js';
 import { invokeTool, connectionStatus, type InvokeContext } from './invoke.js';
 import { BUNDLED_AGENT_TOOL_CATALOG } from './agent-tools.catalog.js';
 import { publicToolDescription } from './public-tool-descriptions.js';
-import {NATIVE_AGENT_TOOLS,nativeToolIcon} from 'brc-shared';
+import {NATIVE_AGENT_TOOLS,NATIVE_TOOL_DESCRIPTIONS,documentNativeSchema,nativeToolIcon} from 'brc-shared';
 import { handlePluginRelayTool, PLUGIN_RELAY_TOOLS } from './plugin-tools.js';
 import type { RegistryClient } from '../plugins/registry.js';
 import { SKILL_RELAY_TOOLS, handleSkillRelayTool } from './skill-tools.js';
@@ -96,10 +96,10 @@ export function exposeMcpAgentTool(name:string,_profile?:string):boolean{return 
 export function composeMcpToolList<T extends {name:string;description:string;inputSchema:unknown;annotations?:Record<string,unknown>}>(agentTools:T[],options:{onlineCount?:number;profile?:string;access?:'read'|'full';plugins?:boolean;skills?:boolean;journal?:boolean}={}){
  const selected=agentTools.filter(t=>NATIVE_AGENT_TOOLS.has(t.name));
  return [
-  {...LIST_DEVICES_TOOL,description:LIST_DEVICES_TOOL.description+' '+(options.onlineCount??0)+' device(s) online.'},
+  {...LIST_DEVICES_TOOL,description:NATIVE_TOOL_DESCRIPTIONS.list_devices+' '+(options.onlineCount??0)+' device(s) online.'},
   ...(options.plugins?PLUGIN_RELAY_TOOLS.filter(t=>options.access!=='read'||t.name==='search_mcp_registry'):[]),
   ...selected
- ].map(t=>({...t,annotations:{...t.annotations,title:nativeToolIcon(t.name)+' '+t.name.replaceAll('_',' ')}}));
+ ].map(t=>({...t,description:t.name==='list_devices'?t.description:(NATIVE_TOOL_DESCRIPTIONS[t.name]??t.description),inputSchema:documentNativeSchema(t.name,t.inputSchema),annotations:{...t.annotations,title:nativeToolIcon(t.name)+' '+t.name.replaceAll('_',' ')}}));
 }
 /** Offline and online definitions have the same fixed names and schemas. */
 export async function liveTools(hub:DeviceHub,store:RelayStore,userId:string){

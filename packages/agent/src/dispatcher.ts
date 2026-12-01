@@ -8,7 +8,7 @@ import {AST_GREP_TOOL_HANDLERS,buildAstGrepToolDefinitions} from './tools/ast-gr
 import {CODING_TOOL_HANDLERS,buildCodingToolDefinitions} from './tools/coding-tools.js';
 import {DEVELOPER_TOOL_HANDLERS,buildDeveloperToolDefinitions} from './tools/developer-tools.js';
 import {nativeLimitConfig,nativeSetLimit} from './runtime/native-limits.js';
-import {NATIVE_AGENT_TOOLS,NATIVE_TOOL_DESCRIPTIONS,nativeToolIcon,type ToolResult} from 'brc-shared';
+import {NATIVE_AGENT_TOOLS,NATIVE_TOOL_DESCRIPTIONS,documentNativeSchema,nativeToolIcon,type ToolResult} from 'brc-shared';
 import {AgentError,failure} from './runtime/errors.js';
 import {activity,activityAction} from './runtime/activity.js';
 import {recordToolPerformance} from './runtime/agent-performance.js';
@@ -51,7 +51,7 @@ export function listTools():ToolDefinition[]{
    schema.properties={key:{type:'string',enum:['fileReadLineLimit','fileWriteLineLimit']},value:{type:'integer',minimum:1,maximum:20000}};
    schema.required=['key','value'];schema.additionalProperties=false;
   }
-  return {...t,description:NATIVE_TOOL_DESCRIPTIONS[name],inputSchema:schema,annotations:{...t.annotations,title:nativeToolIcon(name)+' '+name.replaceAll('_',' ')}};
+  return {...t,description:NATIVE_TOOL_DESCRIPTIONS[name],inputSchema:documentNativeSchema(name,schema),annotations:{...t.annotations,title:nativeToolIcon(name)+' '+name.replaceAll('_',' ')}};
  });
 }
 export async function callTool(name:string,args:Args={}):Promise<ToolResult>{

@@ -4,7 +4,7 @@ import type { ToolDefinition } from 'brc-shared';
 export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
   {
     "name": "get_config",
-    "description": "Get the device's configured file read/write line limits and supported range. Defaults for new installations: 1000 lines each. Use set_config_value to change a limit.",
+    "description": "Read the device's current file read/write configuration.\n\nReturns fileReadLineLimit, fileWriteLineLimit, permitted range, and maximum character/byte budgets.\nNew installations default to 1000 lines each; existing saved preferences may differ. Read this only when the limits matter. Local directory permissions and command policy cannot be changed remotely.\n\nEXAMPLES (arguments):\n- {}",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -13,11 +13,15 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
           "enum": [
             "ui",
             "llm"
-          ]
+          ],
+          "description": "Optional caller-origin metadata; omit for normal calls."
         }
       },
       "additionalProperties": false,
-      "$schema": "http://json-schema.org/draft-07/schema#"
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "examples": [
+        {}
+      ]
     },
     "annotations": {
       "title": "⚙ get config",
@@ -26,7 +30,7 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
   },
   {
     "name": "set_config_value",
-    "description": "Change fileReadLineLimit or fileWriteLineLimit to an integer from 1 to 20000. Applies to future operations. Does not change filesystem permissions or blocked commands.",
+    "description": "Change one saved file line limit.\n\nAllowed keys: fileReadLineLimit (default number of lines read) and fileWriteLineLimit (maximum lines per write_file call). Integer values 1-20000.\nUse to resolve a line-limit error or honor the user's preference. This does not change allowed directories, blocked commands or the independent byte/character ceilings.\n\nEXAMPLES (arguments):\n- {\"key\":\"fileReadLineLimit\",\"value\":5000}\n- {\"key\":\"fileWriteLineLimit\",\"value\":5000}",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -35,12 +39,14 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
           "enum": [
             "fileReadLineLimit",
             "fileWriteLineLimit"
-          ]
+          ],
+          "description": "fileReadLineLimit or fileWriteLineLimit."
         },
         "value": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 20000
+          "maximum": 20000,
+          "description": "New integer line limit, from 1 to 20000."
         }
       },
       "required": [
@@ -48,7 +54,17 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
         "value"
       ],
       "additionalProperties": false,
-      "$schema": "http://json-schema.org/draft-07/schema#"
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "examples": [
+        {
+          "key": "fileReadLineLimit",
+          "value": 5000
+        },
+        {
+          "key": "fileWriteLineLimit",
+          "value": 5000
+        }
+      ]
     },
     "annotations": {
       "title": "🎚 set config value",
@@ -59,56 +75,85 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
   },
   {
     "name": "read_file",
-    "description": "Read a local file or URL. Text: offset is zero-based, negative offsets read from the end, length defaults to fileReadLineLimit. maxChars controls text size (default 64000, max 128000). PDF offsets count pages. Follow returned continuation only for missing content.",
+    "description": "Read contents from an authorized file or URL without starting a shell command.\n\nPAGINATION: offset=0 reads from the beginning; positive offsets are zero-based; negative offsets select a tail. length defaults to fileReadLineLimit (normally 1000). Negative text offsets select the requested tail; the character budget still applies.\nOUTPUT: maxChars defaults to 64000, maximum 128000. Inspect returned read metadata for truncation and next. Request enough relevant lines in one call and continue only when more context is needed.\nFORMATS: text uses lines; PDF uses zero-based pages (default 3, max 5 per call); images return viewable content; Excel uses sheet and A1 range. DOCX supports document text and XML views through the document handler. For a URL set isUrl=true.\nUse read_multiple_files for several known paths. Use search for unknown paths or locations. Prefer absolute paths appropriate to the selected device.\n\nEXAMPLES (arguments):\n- {\"path\":\"D:/project/src/index.ts\",\"offset\":0,\"length\":200}\n- {\"path\":\"D:/project/log.txt\",\"offset\":-20}\n- {\"path\":\"D:/project/report.pdf\",\"offset\":2,\"length\":2}\n- {\"path\":\"D:/project/data.xlsx\",\"sheet\":\"Sheet1\",\"range\":\"A1:D20\"}",
     "inputSchema": {
       "type": "object",
       "properties": {
         "path": {
           "type": "string",
-          "minLength": 1
+          "minLength": 1,
+          "description": "Absolute allowed file path, or URL with isUrl=true."
         },
         "maxChars": {
           "type": "integer",
           "minimum": 1000,
           "maximum": 128000,
-          "description": "Model-facing text budget, default 64000 characters. Follow read.next for contiguous pages; opt in to larger context only when needed."
+          "description": "Text character budget, 1000-128000; default 64000."
         },
         "isUrl": {
           "type": "boolean",
-          "default": false
+          "default": false,
+          "description": "True when path is a URL; default false."
         },
         "offset": {
           "type": "integer",
-          "default": 0
+          "default": 0,
+          "description": "Zero-based start line/page; negative text offset reads a tail."
         },
         "length": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 20000
+          "maximum": 20000,
+          "description": "Requested line count, default configured read limit; PDF defaults to 3 pages, capped at 5."
         },
         "sheet": {
-          "type": "string"
+          "type": "string",
+          "description": "Excel sheet name or zero-based index as a string."
         },
         "range": {
-          "type": "string"
+          "type": "string",
+          "description": "Excel A1 cell range, e.g. A1:D20."
         },
         "options": {
           "type": "object",
-          "additionalProperties": {}
+          "additionalProperties": {},
+          "description": "Optional supported format-specific options."
         },
         "origin": {
           "type": "string",
           "enum": [
             "ui",
             "llm"
-          ]
+          ],
+          "description": "Optional caller-origin metadata."
         }
       },
       "required": [
         "path"
       ],
       "additionalProperties": false,
-      "$schema": "http://json-schema.org/draft-07/schema#"
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "examples": [
+        {
+          "path": "D:/project/src/index.ts",
+          "offset": 0,
+          "length": 200
+        },
+        {
+          "path": "D:/project/log.txt",
+          "offset": -20
+        },
+        {
+          "path": "D:/project/report.pdf",
+          "offset": 2,
+          "length": 2
+        },
+        {
+          "path": "D:/project/data.xlsx",
+          "sheet": "Sheet1",
+          "range": "A1:D20"
+        }
+      ]
     },
     "annotations": {
       "title": "📖 read file",
@@ -118,7 +163,7 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
   },
   {
     "name": "read_multiple_files",
-    "description": "Read 1-64 local files concurrently in one call. Pass paths or files with per-file offset/length; omitted length uses fileReadLineLimit. maxChars controls combined response (default 128000, max 160000). Use read_file for one path.",
+    "description": "Read multiple known files concurrently. Results identify each path, and a failure for one file does not stop all others.\n\nSupply paths for default ranges or files for individual ranges; both together may contain at most 64 entries. Omitted length uses fileReadLineLimit.\nCombined maxChars defaults to 128000, maximum 160000. Inspect per-file truncation and continue only missing ranges. Batch PDF reads are capped at two pages each; media share a bounded input budget.\nUse read_file for one file or a larger focused page. Reuse the successful results; do not repeat the entire batch if one entry failed.\n\nEXAMPLES (arguments):\n- {\"paths\":[\"D:/project/src/a.ts\",\"D:/project/src/b.ts\"]}\n- {\"files\":[{\"path\":\"D:/project/src/a.ts\",\"offset\":100,\"length\":80},{\"path\":\"D:/project/src/b.ts\",\"length\":120}],\"maxChars\":96000}",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -126,7 +171,7 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
           "type": "integer",
           "minimum": 1000,
           "maximum": 160000,
-          "description": "Combined text budget, default 128000 characters. Per-file pages stay compact; follow batch.continuations for omitted source."
+          "description": "Combined text budget, 1000-160000, default 128000."
         },
         "paths": {
           "type": "array",
@@ -135,7 +180,8 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
             "minLength": 1
           },
           "maxItems": 64,
-          "default": []
+          "default": [],
+          "description": "Known absolute file paths, read using configured defaults."
         },
         "files": {
           "type": "array",
@@ -143,15 +189,18 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
             "type": "object",
             "properties": {
               "path": {
-                "type": "string"
+                "type": "string",
+                "description": "Absolute allowed file path."
               },
               "offset": {
-                "type": "integer"
+                "type": "integer",
+                "description": "Zero-based line/page start or negative text tail."
               },
               "length": {
                 "type": "integer",
                 "minimum": 1,
-                "maximum": 20000
+                "maximum": 20000,
+                "description": "Lines/pages to read for this entry."
               }
             },
             "required": [
@@ -160,7 +209,8 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
             "additionalProperties": false
           },
           "maxItems": 64,
-          "default": []
+          "default": [],
+          "description": "Per-file path and optional offset/length; at most 64 total entries with paths."
         }
       },
       "additionalProperties": false,
@@ -172,7 +222,8 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
           ],
           "properties": {
             "paths": {
-              "minItems": 1
+              "minItems": 1,
+              "description": "Known absolute file paths, read using configured defaults."
             }
           }
         },
@@ -182,9 +233,32 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
           ],
           "properties": {
             "files": {
-              "minItems": 1
+              "minItems": 1,
+              "description": "Per-file path and optional offset/length; at most 64 total entries with paths."
             }
           }
+        }
+      ],
+      "examples": [
+        {
+          "paths": [
+            "D:/project/src/a.ts",
+            "D:/project/src/b.ts"
+          ]
+        },
+        {
+          "files": [
+            {
+              "path": "D:/project/src/a.ts",
+              "offset": 100,
+              "length": 80
+            },
+            {
+              "path": "D:/project/src/b.ts",
+              "length": 120
+            }
+          ],
+          "maxChars": 96000
         }
       ]
     },
@@ -195,44 +269,61 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
   },
   {
     "name": "list_directory",
-    "description": "List files and directories at a known path. Choose depth and limit to control output. Use start_search to find unknown paths.",
+    "description": "List files and directories at a known authorized path.\n\ndepth=1 lists direct children; depth=2 includes one nested level (default); up to 5 for deeper traversal. offset and limit page the listing (default 200, max 500 entries).\nFollow the returned continuation for missing entries. Use start_search instead of listing a huge repository to find a filename. A missing or denied path is not an empty directory.\n\nEXAMPLES (arguments):\n- {\"path\":\"D:/project\",\"depth\":1}\n- {\"path\":\"D:/project/src\",\"depth\":2,\"offset\":200,\"limit\":200}",
     "inputSchema": {
       "type": "object",
       "properties": {
         "path": {
-          "type": "string"
+          "type": "string",
+          "description": "Absolute allowed directory path."
         },
         "depth": {
           "type": "integer",
           "minimum": 1,
           "maximum": 5,
-          "default": 2
+          "default": 2,
+          "description": "Recursion depth 1-5, default 2."
         },
         "offset": {
           "type": "integer",
           "minimum": 0,
           "maximum": 50000,
-          "default": 0
+          "default": 0,
+          "description": "Zero-based result offset, default 0."
         },
         "limit": {
           "type": "integer",
           "minimum": 1,
           "maximum": 500,
-          "default": 200
+          "default": 200,
+          "description": "Maximum entries, 1-500, default 200."
         },
         "origin": {
           "type": "string",
           "enum": [
             "ui",
             "llm"
-          ]
+          ],
+          "description": "Optional caller-origin metadata."
         }
       },
       "required": [
         "path"
       ],
       "additionalProperties": false,
-      "$schema": "http://json-schema.org/draft-07/schema#"
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "examples": [
+        {
+          "path": "D:/project",
+          "depth": 1
+        },
+        {
+          "path": "D:/project/src",
+          "depth": 2,
+          "offset": 200,
+          "limit": 200
+        }
+      ]
     },
     "annotations": {
       "title": "📂 list directory",
@@ -241,19 +332,25 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
   },
   {
     "name": "get_file_info",
-    "description": "Get metadata such as file type, size and modification time for an existing path.",
+    "description": "Retrieve metadata about a file or directory without reading its full content.\n\nUseful for file type, size, timestamps, and available format-specific metadata. Use read_file for actual source. A missing or denied path returns an error.\n\nEXAMPLES (arguments):\n- {\"path\":\"D:/project/src/index.ts\"}",
     "inputSchema": {
       "type": "object",
       "properties": {
         "path": {
-          "type": "string"
+          "type": "string",
+          "description": "Absolute allowed path whose information is requested."
         }
       },
       "required": [
         "path"
       ],
       "additionalProperties": false,
-      "$schema": "http://json-schema.org/draft-07/schema#"
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "examples": [
+        {
+          "path": "D:/project/src/index.ts"
+        }
+      ]
     },
     "annotations": {
       "title": "ℹ get file info",
@@ -262,15 +359,17 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
   },
   {
     "name": "start_search",
-    "description": "Search filenames or file contents with ripgrep. Set searchType to files or content; use literalSearch when appropriate. wait:true returns a bounded completed search. For code syntax use ast_search.",
+    "description": "Find files by name or search inside files using ripgrep.\n\nSEARCH STRATEGY: searchType=files for package.json, config files and names/extensions. searchType=content for functions, comments, imports and strings. For code structures use ast_search. Regex is the default; literalSearch=true treats punctuation such as parentheses and backslashes as text.\nfilePattern narrows file types; ignoreCase defaults to true; includeHidden defaults to false. contextLines selects surrounding lines; includeSource requests available source context.\nwait=true returns a bounded short search in one call. wait=false starts a progressive search and returns a sessionId; continue with get_more_search_results. maxResults and timeout_ms bound work; earlyTermination can stop an exact filename match.\nCorrect an invalid regex or explicitly use literal matching when intended. Narrow overly broad results rather than repeating the same search. Reuse source already returned.\n\nEXAMPLES (arguments):\n- {\"path\":\"D:/project\",\"searchType\":\"files\",\"pattern\":\"package.json\",\"literalSearch\":true,\"wait\":true}\n- {\"path\":\"D:/project/src\",\"searchType\":\"content\",\"pattern\":\"toast.error(\",\"literalSearch\":true,\"filePattern\":\"*.tsx\",\"contextLines\":3,\"wait\":true,\"maxResults\":50}",
     "inputSchema": {
       "type": "object",
       "properties": {
         "path": {
-          "type": "string"
+          "type": "string",
+          "description": "Absolute allowed search root."
         },
         "pattern": {
-          "type": "string"
+          "type": "string",
+          "description": "Filename pattern or content regex/text."
         },
         "searchType": {
           "type": "string",
@@ -278,50 +377,62 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
             "files",
             "content"
           ],
-          "default": "files"
+          "default": "files",
+          "description": "files or content, default files."
         },
         "filePattern": {
-          "type": "string"
+          "type": "string",
+          "description": "Optional filename filter, e.g. *.ts."
         },
         "ignoreCase": {
           "type": "boolean",
-          "default": true
+          "default": true,
+          "description": "Case-insensitive matching, default true."
         },
         "maxResults": {
-          "type": "number"
+          "type": "number",
+          "description": "Maximum matches to collect."
         },
         "includeHidden": {
           "type": "boolean",
-          "default": false
+          "default": false,
+          "description": "Include hidden paths, default false."
         },
         "contextLines": {
           "type": "number",
-          "default": 5
+          "default": 5,
+          "description": "Surrounding content lines, default 5."
         },
         "includeSource": {
           "type": "boolean",
-          "default": true
+          "default": true,
+          "description": "Include source context, default true."
         },
         "timeout_ms": {
-          "type": "number"
+          "type": "number",
+          "description": "Search time budget in milliseconds."
         },
         "earlyTermination": {
-          "type": "boolean"
+          "type": "boolean",
+          "description": "Stop early on an exact filename match when appropriate."
         },
         "literalSearch": {
           "type": "boolean",
-          "default": false
+          "default": false,
+          "description": "Treat pattern as literal text, default false."
         },
         "wait": {
           "type": "boolean",
-          "default": false
+          "default": false,
+          "description": "True for bounded completed results; false for progressive search."
         },
         "origin": {
           "type": "string",
           "enum": [
             "ui",
             "llm"
-          ]
+          ],
+          "description": "Optional caller-origin metadata."
         }
       },
       "required": [
@@ -329,7 +440,26 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
         "pattern"
       ],
       "additionalProperties": false,
-      "$schema": "http://json-schema.org/draft-07/schema#"
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "examples": [
+        {
+          "path": "D:/project",
+          "searchType": "files",
+          "pattern": "package.json",
+          "literalSearch": true,
+          "wait": true
+        },
+        {
+          "path": "D:/project/src",
+          "searchType": "content",
+          "pattern": "toast.error(",
+          "literalSearch": true,
+          "filePattern": "*.tsx",
+          "contextLines": 3,
+          "wait": true,
+          "maxResults": 50
+        }
+      ]
     },
     "annotations": {
       "title": "🔍 start search",
@@ -338,27 +468,42 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
   },
   {
     "name": "get_more_search_results",
-    "description": "Retrieve additional results from an existing search session using its sessionId and offset. Do not start a duplicate search.",
+    "description": "Retrieve additional results from an existing progressive search.\n\noffset selects a zero-based result index; a negative offset selects a tail. length defaults to 100. Use the original sessionId and inspect search status. Stop requesting pages when the needed results have arrived; do not restart a duplicate search.\n\nEXAMPLES (arguments):\n- {\"sessionId\":\"<returned-search-id>\",\"offset\":0,\"length\":100}\n- {\"sessionId\":\"<returned-search-id>\",\"offset\":100,\"length\":50}",
     "inputSchema": {
       "type": "object",
       "properties": {
         "sessionId": {
-          "type": "string"
+          "type": "string",
+          "description": "ID returned by start_search."
         },
         "offset": {
           "type": "number",
-          "default": 0
+          "default": 0,
+          "description": "Start result index, default 0; negative selects tail."
         },
         "length": {
           "type": "number",
-          "default": 100
+          "default": 100,
+          "description": "Maximum results, default 100."
         }
       },
       "required": [
         "sessionId"
       ],
       "additionalProperties": false,
-      "$schema": "http://json-schema.org/draft-07/schema#"
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "examples": [
+        {
+          "sessionId": "<returned-search-id>",
+          "offset": 0,
+          "length": 100
+        },
+        {
+          "sessionId": "<returned-search-id>",
+          "offset": 100,
+          "length": 50
+        }
+      ]
     },
     "annotations": {
       "title": "📑 get more search results",
@@ -367,19 +512,25 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
   },
   {
     "name": "stop_search",
-    "description": "Stop an active search session by sessionId.",
+    "description": "Stop a progressive search when enough matches have been collected or it is no longer needed.\n\nPass the session ID returned by start_search. Do not stop unrelated searches. Obtain any remaining available results from that session when needed.\n\nEXAMPLES (arguments):\n- {\"sessionId\":\"<returned-search-id>\"}",
     "inputSchema": {
       "type": "object",
       "properties": {
         "sessionId": {
-          "type": "string"
+          "type": "string",
+          "description": "Active search identifier."
         }
       },
       "required": [
         "sessionId"
       ],
       "additionalProperties": false,
-      "$schema": "http://json-schema.org/draft-07/schema#"
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "examples": [
+        {
+          "sessionId": "<returned-search-id>"
+        }
+      ]
     },
     "annotations": {
       "title": "🔎 stop search",
@@ -389,15 +540,17 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
   },
   {
     "name": "write_file",
-    "description": "Write text to a file using mode:rewrite or append. Specify mode for existing nonempty files. Respects fileWriteLineLimit (configurable) and 1 MiB per call. Send one complete write when it fits. For a focused change use edit_block.",
+    "description": "Write or append file contents. Use for creating a file or intentionally replacing its full contents.\n\nMODES: rewrite replaces the whole file; append adds only the supplied text. Existing nonempty files require explicit mode. Missing parent directories are created where permitted.\nLIMITS: configured fileWriteLineLimit (normally 1000; up to 20000) and 1 MiB UTF-8 input per call. Write complete content once when it fits. For oversized new files use rewrite followed by append chunks containing only new content; do not replay successful chunks.\nFORMAT HANDLING: text is a string; supported Excel handlers accept JSON cell data and DOCX handlers support document content. Do not use this text tool to write raw binary PDF data.\nRECOVERY: WRITE_LINE_LIMIT, WRITE_SIZE_LIMIT or WRITE_MODE_REQUIRED mean the request was rejected before writing. Correct the arguments. If a direct write was interrupted, inspect current content before retrying; writes are not atomic.\nFor focused changes use edit_block, and for several creations/rewrites use workspace_batch. Never overlap writes to the same path.\n\nEXAMPLES (arguments):\n- {\"path\":\"D:/project/src/example.ts\",\"mode\":\"rewrite\",\"content\":\"export const ready = true;\\n\"}\n- {\"path\":\"D:/project/notes.txt\",\"mode\":\"append\",\"content\":\"Next note\\n\"}",
     "inputSchema": {
       "type": "object",
       "properties": {
         "path": {
-          "type": "string"
+          "type": "string",
+          "description": "Absolute allowed destination path."
         },
         "content": {
-          "type": "string"
+          "type": "string",
+          "description": "Full text for rewrite, or only additional content for append."
         },
         "mode": {
           "type": "string",
@@ -405,14 +558,16 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
             "rewrite",
             "append"
           ],
-          "default": "rewrite"
+          "default": "rewrite",
+          "description": "rewrite or append. Choose explicitly for an existing nonempty file."
         },
         "origin": {
           "type": "string",
           "enum": [
             "ui",
             "llm"
-          ]
+          ],
+          "description": "Optional caller-origin metadata."
         }
       },
       "required": [
@@ -420,7 +575,19 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
         "content"
       ],
       "additionalProperties": false,
-      "$schema": "http://json-schema.org/draft-07/schema#"
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "examples": [
+        {
+          "path": "D:/project/src/example.ts",
+          "mode": "rewrite",
+          "content": "export const ready = true;\n"
+        },
+        {
+          "path": "D:/project/notes.txt",
+          "mode": "append",
+          "content": "Next note\n"
+        }
+      ]
     },
     "annotations": {
       "title": "💾 write file",
@@ -431,30 +598,34 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
   },
   {
     "name": "edit_block",
-    "description": "Replace exact old_string with new_string in one file. Include unique surrounding lines; expected_replacements defaults to 1. Group multiple replacements in edits[]. If a match fails, use the returned source context. Direct write; never overlap writes to the same file.",
+    "description": "Apply surgical find-and-replace edits to one existing file.\n\nTEXT MODE: file_path, old_string and new_string; expected_replacements defaults to 1. Include enough surrounding text to uniquely identify the intended change, preserving whitespace and indentation. Empty new_string deletes the match. replace_all=true explicitly requests all exact occurrences in plain text.\nGROUPED EDITS: use edits[] for all known changes in one file, applied in order to its working content. Use edit_files for changes to multiple files. Do not issue one remote call for each known hunk.\nSTRUCTURED FORMATS: Excel supports range and content (e.g. Sheet1!A1:B2 and a 2D cell array). DOCX supports XML find/replace through its document handler. Do not mix range and plain-text arguments.\nRECOVERY: on a mismatch or unexpected match count, inspect returned current source/candidate lines and NEXT_READ. Correct old_string using exact source; do not repeat identical arguments. Unique indentation-only recovery may be available; arbitrary fuzzy matching is not guaranteed.\nDirect writes are not atomic; do not overlap edits to the same path. Verify the combined change once.\n\nEXAMPLES (arguments):\n- {\"file_path\":\"D:/project/src/config.ts\",\"old_string\":\"const port = 3000;\",\"new_string\":\"const port = 8080;\"}\n- {\"file_path\":\"D:/project/src/config.ts\",\"edits\":[{\"old_string\":\"const port = 3000;\",\"new_string\":\"const port = 8080;\"},{\"old_string\":\"debug = true\",\"new_string\":\"debug = false\"}]}",
     "inputSchema": {
       "type": "object",
       "properties": {
         "file_path": {
           "type": "string",
-          "minLength": 1
+          "minLength": 1,
+          "description": "Absolute path to the existing file."
         },
         "old_string": {
-          "type": "string"
+          "type": "string",
+          "description": "Exact current source text with unique surrounding context."
         },
         "new_string": {
-          "type": "string"
+          "type": "string",
+          "description": "Replacement text; empty removes the match."
         },
         "expected_replacements": {
           "type": "integer",
           "minimum": 1,
           "maximum": 10000,
-          "default": 1
+          "default": 1,
+          "description": "Exact number of expected matches, default 1."
         },
         "replace_all": {
           "type": "boolean",
           "default": false,
-          "description": "Replace all exact matches, only with explicit authorization. Does not perform fuzzy edits."
+          "description": "Replace every exact occurrence in plain text, default false."
         },
         "edits": {
           "type": "array",
@@ -462,20 +633,23 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
             "type": "object",
             "properties": {
               "old_string": {
-                "type": "string"
+                "type": "string",
+                "description": "Exact source in the working content."
               },
               "new_string": {
-                "type": "string"
+                "type": "string",
+                "description": "Replacement text."
               },
               "expected_replacements": {
                 "type": "integer",
                 "minimum": 1,
-                "default": 1
+                "default": 1,
+                "description": "Expected matches for this hunk, default 1."
               },
               "replace_all": {
                 "type": "boolean",
                 "default": false,
-                "description": "Replace every exact occurrence only when explicitly requested; never guess broad replacements."
+                "description": "Replace every exact match for this plain-text hunk."
               }
             },
             "required": [
@@ -483,29 +657,55 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
               "new_string"
             ],
             "additionalProperties": false
-          }
+          },
+          "description": "Ordered replacements within one file; alternative to old_string/new_string."
         },
         "range": {
-          "type": "string"
+          "type": "string",
+          "description": "Excel range including sheet, e.g. Sheet1!A1:B2."
         },
-        "content": {},
+        "content": {
+          "description": "Structured replacement content for range mode."
+        },
         "options": {
           "type": "object",
-          "additionalProperties": {}
+          "additionalProperties": {},
+          "description": "Optional supported format settings."
         },
         "origin": {
           "type": "string",
           "enum": [
             "ui",
             "llm"
-          ]
+          ],
+          "description": "Optional caller-origin metadata."
         }
       },
       "required": [
         "file_path"
       ],
       "additionalProperties": false,
-      "$schema": "http://json-schema.org/draft-07/schema#"
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "examples": [
+        {
+          "file_path": "D:/project/src/config.ts",
+          "old_string": "const port = 3000;",
+          "new_string": "const port = 8080;"
+        },
+        {
+          "file_path": "D:/project/src/config.ts",
+          "edits": [
+            {
+              "old_string": "const port = 3000;",
+              "new_string": "const port = 8080;"
+            },
+            {
+              "old_string": "debug = true",
+              "new_string": "debug = false"
+            }
+          ]
+        }
+      ]
     },
     "annotations": {
       "title": "✏ edit block",
@@ -516,7 +716,7 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
   },
   {
     "name": "edit_files",
-    "description": "Apply exact replacements to 1-16 distinct files. Each files[] entry has path and edits[] (old_string, new_string, expected_replacements). All matches are checked before writes; independent files write concurrently. No rollback after a write failure.",
+    "description": "Apply exact text replacements to multiple distinct existing UTF-8 files in one call.\n\nfiles[] contains 1-16 paths and 1-100 ordered edits per file. Group all hunks per path; duplicate targets are rejected. Exact match counts are validated before any writes.\ndryRun=true validates without writing; default false applies. Independent changed files write concurrently in bounded waves. Combined prepared output is limited to 16 MiB.\nRECOVERY: a preparation mismatch writes nothing. Use returned source context to correct anchors. Later I/O failures may leave completed or partially written files: inspect completedPaths and failed targets before retrying only missing work. No rollback.\nUse workspace_batch for new files and full rewrites. Never write the same target from another parallel operation.\n\nEXAMPLES (arguments):\n- {\"files\":[{\"path\":\"D:/project/src/a.ts\",\"edits\":[{\"old_string\":\"oldApi()\",\"new_string\":\"newApi()\"}]},{\"path\":\"D:/project/src/b.ts\",\"edits\":[{\"old_string\":\"oldApi()\",\"new_string\":\"newApi()\"}]}],\"dryRun\":false}",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -527,7 +727,8 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
             "properties": {
               "path": {
                 "type": "string",
-                "minLength": 1
+                "minLength": 1,
+                "description": "Absolute allowed file path."
               },
               "edits": {
                 "type": "array",
@@ -536,16 +737,19 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
                   "properties": {
                     "old_string": {
                       "type": "string",
-                      "minLength": 1
+                      "minLength": 1,
+                      "description": "Nonempty exact current source anchor."
                     },
                     "new_string": {
-                      "type": "string"
+                      "type": "string",
+                      "description": "Replacement text."
                     },
                     "expected_replacements": {
                       "type": "integer",
                       "minimum": 1,
                       "maximum": 10000,
-                      "default": 1
+                      "default": 1,
+                      "description": "Exact expected count, default 1."
                     }
                   },
                   "required": [
@@ -555,7 +759,8 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
                   "additionalProperties": false
                 },
                 "minItems": 1,
-                "maxItems": 100
+                "maxItems": 100,
+                "description": "1-100 ordered replacements."
               }
             },
             "required": [
@@ -565,18 +770,45 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
             "additionalProperties": false
           },
           "minItems": 1,
-          "maxItems": 16
+          "maxItems": 16,
+          "description": "1-16 distinct existing source files."
         },
         "dryRun": {
           "type": "boolean",
-          "default": false
+          "default": false,
+          "description": "Validate only when true; default false writes changes."
         }
       },
       "required": [
         "files"
       ],
       "additionalProperties": false,
-      "$schema": "http://json-schema.org/draft-07/schema#"
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "examples": [
+        {
+          "files": [
+            {
+              "path": "D:/project/src/a.ts",
+              "edits": [
+                {
+                  "old_string": "oldApi()",
+                  "new_string": "newApi()"
+                }
+              ]
+            },
+            {
+              "path": "D:/project/src/b.ts",
+              "edits": [
+                {
+                  "old_string": "oldApi()",
+                  "new_string": "newApi()"
+                }
+              ]
+            }
+          ],
+          "dryRun": false
+        }
+      ]
     },
     "annotations": {
       "destructiveHint": true,
@@ -585,13 +817,14 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
   },
   {
     "name": "workspace_batch",
-    "description": "Create, rewrite or edit up to 64 distinct files under path (project root). changes[] contains mode:create or rewrite and content, or edits[]. Set dryRun:false to write. Optional reads return fresh ranges. No rollback. Use edit_files for focused edits.",
+    "description": "Create, rewrite or exact-edit multiple files under a project root, optionally returning fresh file ranges.\n\nCHANGES: up to 64 distinct paths. Each entry supplies either content or edits. mode:create requires a new path; mode:rewrite replaces an existing file. Existing full rewrites require explicit mode. Parent directories must exist. Exact edits use old_string/new_string and expected_replacements.\ndryRun defaults to true (preview); set false to apply authorized changes. Full text respects the configured write line limit. Combined prepared output is capped at 16 MiB. writeConcurrency selects 1-6 independent writers.\nREADS: optional fresh ranges (up to 64) after the batch. maxChars bounds combined readback (default 96000; max 160000). Use only the readbacks needed.\nPreparation errors write nothing. Commit errors may leave partial direct writes. Review completedPaths and current files; no atomic transaction or rollback. Run checks separately.\n\nEXAMPLES (arguments):\n- {\"path\":\"D:/project\",\"dryRun\":false,\"changes\":[{\"path\":\"src/new.ts\",\"mode\":\"create\",\"content\":\"export const value = 1;\\n\"},{\"path\":\"src/config.ts\",\"edits\":[{\"old_string\":\"debug = true\",\"new_string\":\"debug = false\"}]}],\"reads\":[{\"path\":\"src/config.ts\",\"offset\":0,\"length\":30}]}",
     "inputSchema": {
       "type": "object",
       "properties": {
         "path": {
           "type": "string",
-          "minLength": 1
+          "minLength": 1,
+          "description": "Absolute allowed project root."
         },
         "changes": {
           "type": "array",
@@ -600,18 +833,21 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
             "properties": {
               "path": {
                 "type": "string",
-                "minLength": 1
+                "minLength": 1,
+                "description": "Path inside the project root."
               },
               "mode": {
                 "type": "string",
                 "enum": [
                   "create",
                   "rewrite"
-                ]
+                ],
+                "description": "create for new file; rewrite for existing full replacement."
               },
               "content": {
                 "type": "string",
-                "maxLength": 2097152
+                "maxLength": 2097152,
+                "description": "Full file text, mutually exclusive with edits."
               },
               "edits": {
                 "type": "array",
@@ -620,16 +856,19 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
                   "properties": {
                     "old_string": {
                       "type": "string",
-                      "minLength": 1
+                      "minLength": 1,
+                      "description": "Nonempty exact source anchor."
                     },
                     "new_string": {
-                      "type": "string"
+                      "type": "string",
+                      "description": "Replacement text."
                     },
                     "expected_replacements": {
                       "type": "integer",
                       "minimum": 1,
                       "maximum": 10000,
-                      "default": 1
+                      "default": 1,
+                      "description": "Expected exact match count, default 1."
                     }
                   },
                   "required": [
@@ -639,7 +878,8 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
                   "additionalProperties": false
                 },
                 "minItems": 1,
-                "maxItems": 100
+                "maxItems": 100,
+                "description": "Ordered exact replacements for existing text."
               }
             },
             "required": [
@@ -648,7 +888,8 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
             "additionalProperties": false
           },
           "maxItems": 64,
-          "default": []
+          "default": [],
+          "description": "Up to 64 distinct file changes."
         },
         "reads": {
           "type": "array",
@@ -657,17 +898,20 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
             "properties": {
               "path": {
                 "type": "string",
-                "minLength": 1
+                "minLength": 1,
+                "description": "Path inside the project root."
               },
               "offset": {
                 "type": "integer",
                 "minimum": 0,
-                "default": 0
+                "default": 0,
+                "description": "Zero-based start line."
               },
               "length": {
                 "type": "integer",
                 "minimum": 1,
-                "maximum": 20000
+                "maximum": 20000,
+                "description": "Line count; defaults to configured read limit."
               }
             },
             "required": [
@@ -676,30 +920,63 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
             "additionalProperties": false
           },
           "maxItems": 64,
-          "default": []
+          "default": [],
+          "description": "Optional fresh file ranges."
         },
         "writeConcurrency": {
           "type": "integer",
           "minimum": 1,
           "maximum": 6,
-          "default": 6
+          "default": 6,
+          "description": "Maximum parallel writes, 1-6, default 6."
         },
         "dryRun": {
           "type": "boolean",
-          "default": true
+          "default": true,
+          "description": "Default true previews; false writes."
         },
         "maxChars": {
           "type": "integer",
           "minimum": 1000,
           "maximum": 160000,
-          "default": 96000
+          "default": 96000,
+          "description": "Combined readback budget, 1000-160000, default 96000."
         }
       },
       "required": [
         "path"
       ],
       "additionalProperties": false,
-      "$schema": "http://json-schema.org/draft-07/schema#"
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "examples": [
+        {
+          "path": "D:/project",
+          "dryRun": false,
+          "changes": [
+            {
+              "path": "src/new.ts",
+              "mode": "create",
+              "content": "export const value = 1;\n"
+            },
+            {
+              "path": "src/config.ts",
+              "edits": [
+                {
+                  "old_string": "debug = true",
+                  "new_string": "debug = false"
+                }
+              ]
+            }
+          ],
+          "reads": [
+            {
+              "path": "src/config.ts",
+              "offset": 0,
+              "length": 30
+            }
+          ]
+        }
+      ]
     },
     "annotations": {
       "title": "🗃 workspace batch"
@@ -707,19 +984,25 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
   },
   {
     "name": "create_directory",
-    "description": "Create a directory, including required parent directories. Use an absolute allowed path.",
+    "description": "Create a directory or ensure that it exists.\n\nCreates missing nested parent directories in one operation. Only works within allowed directories. If a regular file blocks the target, inspect that path instead of repeatedly creating it.\n\nEXAMPLES (arguments):\n- {\"path\":\"D:/project/src/components\"}",
     "inputSchema": {
       "type": "object",
       "properties": {
         "path": {
-          "type": "string"
+          "type": "string",
+          "description": "Absolute directory path to create."
         }
       },
       "required": [
         "path"
       ],
       "additionalProperties": false,
-      "$schema": "http://json-schema.org/draft-07/schema#"
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "examples": [
+        {
+          "path": "D:/project/src/components"
+        }
+      ]
     },
     "annotations": {
       "title": "📁 create directory",
@@ -729,15 +1012,17 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
   },
   {
     "name": "move_file",
-    "description": "Move or rename a file or directory from source to destination. Use absolute paths inside allowed directories.",
+    "description": "Move or rename files and directories.\n\nSpecify complete source and destination paths within allowed directories. Do not edit a path concurrently while moving it. After an error inspect both paths before retrying.\n\nEXAMPLES (arguments):\n- {\"source\":\"D:/project/src/old.ts\",\"destination\":\"D:/project/src/new.ts\"}",
     "inputSchema": {
       "type": "object",
       "properties": {
         "source": {
-          "type": "string"
+          "type": "string",
+          "description": "Existing absolute source path."
         },
         "destination": {
-          "type": "string"
+          "type": "string",
+          "description": "Intended absolute destination path."
         }
       },
       "required": [
@@ -745,7 +1030,13 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
         "destination"
       ],
       "additionalProperties": false,
-      "$schema": "http://json-schema.org/draft-07/schema#"
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "examples": [
+        {
+          "source": "D:/project/src/old.ts",
+          "destination": "D:/project/src/new.ts"
+        }
+      ]
     },
     "annotations": {
       "title": "📦 move file",
@@ -756,24 +1047,31 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
   },
   {
     "name": "delete_file",
-    "description": "Delete the specified file or directory. Recursive deletion requires explicit recursive option. Confirm the target before using.",
+    "description": "Delete an explicitly selected file or directory.\n\nrecursive=false by default. Set true only when removing the selected directory and all its contents is intended. Verify the target; cancellation does not undo a deletion.\n\nEXAMPLES (arguments):\n- {\"path\":\"D:/project/generated.tmp\"}",
     "inputSchema": {
       "type": "object",
       "properties": {
         "path": {
           "type": "string",
-          "minLength": 1
+          "minLength": 1,
+          "description": "Exact absolute allowed target."
         },
         "recursive": {
           "type": "boolean",
-          "default": false
+          "default": false,
+          "description": "Allow deletion of the directory tree, default false."
         }
       },
       "required": [
         "path"
       ],
       "additionalProperties": false,
-      "$schema": "http://json-schema.org/draft-07/schema#"
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "examples": [
+        {
+          "path": "D:/project/generated.tmp"
+        }
+      ]
     },
     "annotations": {
       "title": "🗑 delete file",
@@ -784,60 +1082,73 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
   },
   {
     "name": "ast_search",
-    "description": "Find syntax-tree patterns with installed ast-grep. Use path, pattern, lang (ts, tsx, js, py, rust, go). $X captures a node; $$$ARGS captures a sequence. Use ripgrep for plain text and filenames.",
+    "description": "Search for syntax-tree patterns using installed ast-grep instead of raw text matching.\n\nUse pattern and lang, or an ast-grep YAML rule (id, language, rule). $X captures a node, $$$ARGS captures a sequence, $_ is a wildcard. Choose the actual source syntax (ts, tsx, js, py, rust, go, etc.).\npath selects a file or directory; globs narrow candidates. maxResults defaults to 200 (max 5000), contextLines controls surrounding lines, timeout_ms limits execution. AST matches are syntax-based, not resolved type references.\nUse start_search for filenames, plain text or regex. If ast-grep is unavailable, report the actual error rather than treating it as no matches.\n\nEXAMPLES (arguments):\n- {\"path\":\"D:/project/src\",\"lang\":\"ts\",\"pattern\":\"oldApi($X)\",\"globs\":[\"*.ts\"],\"maxResults\":50}",
     "inputSchema": {
       "type": "object",
       "properties": {
         "pattern": {
           "type": "string",
           "minLength": 1,
-          "description": "AST pattern, written as code. $X = one node, $$$X = zero or more nodes, $_ = wildcard."
+          "description": "AST code pattern, optionally using capture variables."
         },
         "rule": {
           "type": "string",
-          "description": "Alternative to pattern: an ast-grep YAML rule (id, language, rule: {...})."
+          "description": "Alternative ast-grep YAML rule with id, language and rule."
         },
         "lang": {
           "type": "string",
-          "description": "Language of the pattern, e.g. ts, tsx, js, py, rust, go, java, c, cpp, cs, rb, kotlin, swift, html, css. Omit to infer from file extensions."
+          "description": "Language such as ts, tsx, js or py."
         },
         "path": {
           "type": "string",
           "minLength": 1,
-          "description": "Directory or file to search (absolute; inside allowed directories)."
+          "description": "Absolute allowed file or directory."
         },
         "globs": {
           "type": "array",
           "items": {
             "type": "string"
           },
-          "description": "Include/exclude globs, e.g. [\"**/*.ts\", \"!**/*.test.ts\"]."
+          "description": "Optional file filters."
         },
         "maxResults": {
           "type": "integer",
           "minimum": 1,
           "maximum": 5000,
-          "default": 200
+          "default": 200,
+          "description": "Maximum matches, 1-5000, default 200."
         },
         "contextLines": {
           "type": "integer",
           "minimum": 0,
           "maximum": 10,
           "default": 0,
-          "description": "Source lines to show around each match."
+          "description": "Context lines, 0-10, default 0."
         },
         "timeout_ms": {
           "type": "integer",
           "minimum": 1000,
           "maximum": 100000,
-          "default": 60000
+          "default": 60000,
+          "description": "Search timeout, 1000-100000 ms, default 60000."
         }
       },
       "required": [
         "path"
       ],
       "additionalProperties": false,
-      "$schema": "http://json-schema.org/draft-07/schema#"
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "examples": [
+        {
+          "path": "D:/project/src",
+          "lang": "ts",
+          "pattern": "oldApi($X)",
+          "globs": [
+            "*.ts"
+          ],
+          "maxResults": 50
+        }
+      ]
     },
     "annotations": {
       "title": "🌳 ast search",
@@ -846,63 +1157,83 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
   },
   {
     "name": "ast_rewrite",
-    "description": "Rewrite syntax-tree patterns with installed ast-grep. Pass pattern, rewrite, lang and path. dry_run:true previews; false applies direct writes. Captured variables can be reused. Inspect failures before retrying.",
+    "description": "Replace structural source patterns using installed ast-grep.\n\nSupply pattern, rewrite and lang together, or a YAML rule containing a fix. Captured variables can be reused in the replacement. dry_run=true (default) previews; false applies direct writes.\nRestrict scope with globs. The rewrite validates matched text; it is not a compiler-aware refactoring engine. Never overlap writes to affected files. If commit fails, inspect partial effects before applying only outstanding changes.\n\nEXAMPLES (arguments):\n- {\"path\":\"D:/project/src\",\"lang\":\"ts\",\"pattern\":\"oldApi($X)\",\"rewrite\":\"newApi($X)\",\"globs\":[\"*.ts\"],\"dry_run\":true}\n- {\"path\":\"D:/project/src/a.ts\",\"lang\":\"ts\",\"pattern\":\"oldApi($X)\",\"rewrite\":\"newApi($X)\",\"dry_run\":false}",
     "inputSchema": {
       "type": "object",
       "properties": {
         "pattern": {
           "type": "string",
           "minLength": 1,
-          "description": "AST pattern to match (use with rewrite and lang)."
+          "description": "AST match pattern; requires rewrite and lang."
         },
         "rewrite": {
           "type": "string",
-          "description": "Replacement code; may reuse meta-variables from the pattern ($X, $$$X)."
+          "description": "Replacement code, optionally reusing captures."
         },
         "rule": {
           "type": "string",
-          "description": "Alternative to pattern/rewrite: an ast-grep YAML rule with a fix (id, language, rule: {...}, fix: ...)."
+          "description": "Alternative YAML rule with fix."
         },
         "lang": {
           "type": "string",
-          "description": "Language of the pattern (required with pattern), e.g. ts, tsx, js, py, rust, go, java."
+          "description": "Language required in pattern mode."
         },
         "path": {
           "type": "string",
           "minLength": 1,
-          "description": "Directory or file to rewrite (absolute; inside allowed directories)."
+          "description": "Absolute allowed file or directory."
         },
         "globs": {
           "type": "array",
           "items": {
             "type": "string"
           },
-          "description": "Include/exclude globs, e.g. [\"src/**/*.ts\", \"!**/*.d.ts\"]."
+          "description": "Optional file filters."
         },
         "dry_run": {
           "type": "boolean",
           "default": true,
-          "description": "Default true: preview plus SHA-256 hashes. Set false for guarded atomic per-file writes."
+          "description": "True previews, false applies; default true."
         },
         "contextLines": {
           "type": "integer",
           "minimum": 0,
           "maximum": 10,
           "default": 2,
-          "description": "Context lines in the diff."
+          "description": "Context lines, 0-10, default 2."
         },
         "timeout_ms": {
           "type": "integer",
           "minimum": 1000,
           "maximum": 100000,
-          "default": 60000
+          "default": 60000,
+          "description": "Timeout, 1000-100000 ms, default 60000."
         }
       },
       "required": [
         "path"
       ],
       "additionalProperties": false,
-      "$schema": "http://json-schema.org/draft-07/schema#"
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "examples": [
+        {
+          "path": "D:/project/src",
+          "lang": "ts",
+          "pattern": "oldApi($X)",
+          "rewrite": "newApi($X)",
+          "globs": [
+            "*.ts"
+          ],
+          "dry_run": true
+        },
+        {
+          "path": "D:/project/src/a.ts",
+          "lang": "ts",
+          "pattern": "oldApi($X)",
+          "rewrite": "newApi($X)",
+          "dry_run": false
+        }
+      ]
     },
     "annotations": {
       "title": "🪄 ast rewrite",
@@ -913,20 +1244,20 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
   },
   {
     "name": "run_command",
-    "description": "Run a command and return output plus exit code. Use program/args for direct executable invocation, or command for shell scripts. Use start_process for interactive work and run_parallel for independent commands.",
+    "description": "Run a command on the selected device and return output and execution status.\n\nUse command for shell syntax or program plus args for direct executable invocation. cwd chooses working directory; shell selects an installed shell. Use syntax appropriate for Windows or Unix.\nShort commands return results; longer work may return a pending job ID. Use get_job or wait_jobs with that ID, not a repeated command. max_runtime_ms bounds the managed job lifetime; timeout_ms is the command time setting. maxOutputChars bounds output; raw requests unfiltered formatting.\nUse start_process for interactive sessions, run_parallel for independent commands. Inspect exit codes and uncertain side effects before retrying.\n\nEXAMPLES (arguments):\n- {\"command\":\"git status --short\",\"cwd\":\"D:/project\"}\n- {\"program\":\"node\",\"args\":[\"--version\"],\"cwd\":\"D:/project\"}",
     "inputSchema": {
       "type": "object",
       "properties": {
         "command": {
           "type": "string",
           "minLength": 1,
-          "description": "Shell command, only when program is not supplied."
+          "description": "Shell command, alternative to program."
         },
         "program": {
           "type": "string",
           "minLength": 1,
           "maxLength": 1024,
-          "description": "Executable name or absolute path. Runs directly without a shell; on Windows, native .exe programs only."
+          "description": "Executable for direct invocation."
         },
         "args": {
           "type": "array",
@@ -936,37 +1267,56 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
           },
           "maxItems": 128,
           "default": [],
-          "description": "Literal argv values for program; spaces and shell operators in arguments are never interpolated by a shell."
+          "description": "Argument strings passed to program."
         },
         "cwd": {
-          "type": "string"
+          "type": "string",
+          "description": "Working directory."
         },
         "timeout_ms": {
           "type": "integer",
           "minimum": 1,
-          "default": 60000
+          "default": 60000,
+          "description": "Command timeout setting in milliseconds."
         },
         "shell": {
-          "type": "string"
+          "type": "string",
+          "description": "Installed shell for command mode."
         },
         "maxOutputChars": {
           "type": "integer",
           "minimum": 1000,
           "maximum": 1000000,
-          "default": 100000
+          "default": 100000,
+          "description": "Output character budget, 1000-1000000, default 100000."
         },
         "raw": {
           "type": "boolean",
-          "default": false
+          "default": false,
+          "description": "Request raw output, default false."
         },
         "max_runtime_ms": {
           "type": "integer",
           "minimum": 1000,
-          "maximum": 21600000
+          "maximum": 21600000,
+          "description": "Managed job lifetime, 1000-21600000 ms."
         }
       },
       "additionalProperties": false,
-      "$schema": "http://json-schema.org/draft-07/schema#"
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "examples": [
+        {
+          "command": "git status --short",
+          "cwd": "D:/project"
+        },
+        {
+          "program": "node",
+          "args": [
+            "--version"
+          ],
+          "cwd": "D:/project"
+        }
+      ]
     },
     "annotations": {
       "title": "💻 run command",
@@ -977,28 +1327,33 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
   },
   {
     "name": "start_process",
-    "description": "Start a shell command or interactive process on the connected device. Returns output and PID if still running. Use read_process_output for more output; interact_with_process for input. Choose syntax for the device shell.",
+    "description": "Start a terminal process with interactive session and prompt detection.\n\nSuitable for shell commands, REPLs and long-running terminal work. Choose the device OS and available shell; command and timeout_ms are required. verbose_timing enables diagnostic timings.\nSTATES: finished, waiting for input or still running. timeout_ms is an initial wait, not proof that execution finished. Use returned PID/session with read_process_output for more output; interact_with_process for input. Do not restart a command merely because the first response timed out.\n\nEXAMPLES (arguments):\n- {\"command\":\"python -i\",\"timeout_ms\":2000,\"shell\":\"powershell\"}\n- {\"command\":\"node -i\",\"timeout_ms\":2000}\n- {\"command\":\"pnpm build\",\"timeout_ms\":3000}",
     "inputSchema": {
       "type": "object",
       "properties": {
         "command": {
-          "type": "string"
+          "type": "string",
+          "description": "Shell command or interactive executable to start."
         },
         "timeout_ms": {
-          "type": "number"
+          "type": "number",
+          "description": "Initial wait in milliseconds."
         },
         "shell": {
-          "type": "string"
+          "type": "string",
+          "description": "Optional installed shell."
         },
         "verbose_timing": {
-          "type": "boolean"
+          "type": "boolean",
+          "description": "Include detailed timing diagnostics."
         },
         "origin": {
           "type": "string",
           "enum": [
             "ui",
             "llm"
-          ]
+          ],
+          "description": "Optional caller-origin metadata."
         }
       },
       "required": [
@@ -1006,7 +1361,22 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
         "timeout_ms"
       ],
       "additionalProperties": false,
-      "$schema": "http://json-schema.org/draft-07/schema#"
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "examples": [
+        {
+          "command": "python -i",
+          "timeout_ms": 2000,
+          "shell": "powershell"
+        },
+        {
+          "command": "node -i",
+          "timeout_ms": 2000
+        },
+        {
+          "command": "pnpm build",
+          "timeout_ms": 3000
+        }
+      ]
     },
     "annotations": {
       "title": "🚀 start process",
@@ -1017,38 +1387,56 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
   },
   {
     "name": "read_process_output",
-    "description": "Read new output (offset 0) or a specific range/tail (negative offset) from a process by PID. length defaults to the configured read limit. Do not poll a completed process.",
+    "description": "Read output from an existing terminal process using pagination or a session cursor.\n\noffset=0 reads new output since the last legacy read; positive offsets select absolute retained lines; negative offsets select a tail. length defaults to fileReadLineLimit. timeout_ms defaults to 5000 for new output.\nUse pid or the returned session_id. For cursor-based reads reuse the returned nextCursor. Output buffers are bounded; older evicted lines may be unavailable. Do not replay the command just to recover missing output.\nInspect process state and exit code; stop polling finished sessions. verbose_timing enables diagnostic timing.\n\nEXAMPLES (arguments):\n- {\"pid\":1234,\"offset\":0,\"length\":100,\"timeout_ms\":3000}\n- {\"pid\":1234,\"offset\":-20,\"length\":20}",
     "inputSchema": {
       "type": "object",
       "properties": {
         "pid": {
-          "type": "integer"
+          "type": "integer",
+          "description": "PID returned by start_process."
         },
         "session_id": {
           "type": "string",
           "format": "uuid",
-          "description": "Stable start_process session ID, recoverable across agent restarts when paired encrypted journaling is enabled."
+          "description": "Live terminal session UUID."
         },
         "cursor": {
           "type": "integer",
           "minimum": 0,
-          "description": "Absolute output line cursor, independent of the legacy offset=0 read pointer. Reports lostOutput when older lines were evicted."
+          "description": "Returned session output cursor."
         },
         "timeout_ms": {
-          "type": "number"
+          "type": "number",
+          "description": "Wait for new output in ms, default 5000."
         },
         "offset": {
-          "type": "number"
+          "type": "number",
+          "description": "0=new output, positive=absolute lines, negative=tail."
         },
         "length": {
-          "type": "number"
+          "type": "number",
+          "description": "Maximum lines, default configured read line limit."
         },
         "verbose_timing": {
-          "type": "boolean"
+          "type": "boolean",
+          "description": "Include timing diagnostics."
         }
       },
       "additionalProperties": false,
-      "$schema": "http://json-schema.org/draft-07/schema#"
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "examples": [
+        {
+          "pid": 1234,
+          "offset": 0,
+          "length": 100,
+          "timeout_ms": 3000
+        },
+        {
+          "pid": 1234,
+          "offset": -20,
+          "length": 20
+        }
+      ]
     },
     "annotations": {
       "title": "📜 read process output",
@@ -1057,24 +1445,29 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
   },
   {
     "name": "interact_with_process",
-    "description": "Send input to an existing interactive process by PID and retrieve resulting output.",
+    "description": "Send input to an existing terminal or REPL and retrieve newly available output.\n\nUse the PID from start_process, not a new command. wait_for_prompt defaults to true; timeout_ms defaults to 8000. Set verbose_timing for diagnostics.\nFor a delayed response inspect process output/state before sending another input. Avoid duplicate commands or restarting an interactive session.\n\nEXAMPLES (arguments):\n- {\"pid\":1234,\"input\":\"print(2 + 2)\\n\",\"wait_for_prompt\":true,\"timeout_ms\":3000}",
     "inputSchema": {
       "type": "object",
       "properties": {
         "pid": {
-          "type": "number"
+          "type": "number",
+          "description": "Existing interactive PID."
         },
         "input": {
-          "type": "string"
+          "type": "string",
+          "description": "Text to send, including newline when needed."
         },
         "timeout_ms": {
-          "type": "number"
+          "type": "number",
+          "description": "Maximum wait in ms, default 8000."
         },
         "wait_for_prompt": {
-          "type": "boolean"
+          "type": "boolean",
+          "description": "Wait for recognized prompt, default true."
         },
         "verbose_timing": {
-          "type": "boolean"
+          "type": "boolean",
+          "description": "Include timing diagnostics."
         }
       },
       "required": [
@@ -1082,7 +1475,15 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
         "input"
       ],
       "additionalProperties": false,
-      "$schema": "http://json-schema.org/draft-07/schema#"
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "examples": [
+        {
+          "pid": 1234,
+          "input": "print(2 + 2)\n",
+          "wait_for_prompt": true,
+          "timeout_ms": 3000
+        }
+      ]
     },
     "annotations": {
       "title": "⌨ interact with process",
@@ -1093,19 +1494,25 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
   },
   {
     "name": "force_terminate",
-    "description": "Terminate an active terminal session by PID. This does not undo previous side effects.",
+    "description": "Terminate a running terminal session.\n\nUse the PID from start_process or list_sessions. This stops the selected session and does not undo earlier side effects. Use cancel_job for managed jobs.\n\nEXAMPLES (arguments):\n- {\"pid\":1234}",
     "inputSchema": {
       "type": "object",
       "properties": {
         "pid": {
-          "type": "number"
+          "type": "number",
+          "description": "PID of the session to terminate."
         }
       },
       "required": [
         "pid"
       ],
       "additionalProperties": false,
-      "$schema": "http://json-schema.org/draft-07/schema#"
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "examples": [
+        {
+          "pid": 1234
+        }
+      ]
     },
     "annotations": {
       "title": "⏹ force terminate",
@@ -1116,12 +1523,15 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
   },
   {
     "name": "list_sessions",
-    "description": "List active terminal sessions and PIDs.",
+    "description": "List active managed terminal sessions and their process IDs/status.\n\nUse to find a session before sending input, reading output or terminating it. A blocked session may be waiting for an interactive prompt. This does not enumerate every operating-system process.\n\nEXAMPLES (arguments):\n- {}",
     "inputSchema": {
       "type": "object",
       "properties": {},
       "additionalProperties": false,
-      "$schema": "http://json-schema.org/draft-07/schema#"
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "examples": [
+        {}
+      ]
     },
     "annotations": {
       "title": "🖥 list sessions",
@@ -1130,20 +1540,26 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
   },
   {
     "name": "git_status",
-    "description": "Get Git working-tree status for a repository path.",
+    "description": "Read Git working-tree status for a repository.\n\nProvide an allowed directory within the repository. Identifies changed, staged and untracked files. For actual patches use git_diff. A Git failure is not a clean working tree.\n\nEXAMPLES (arguments):\n- {\"path\":\"D:/project\"}",
     "inputSchema": {
       "type": "object",
       "properties": {
         "path": {
           "type": "string",
-          "minLength": 1
+          "minLength": 1,
+          "description": "Absolute directory within the repository."
         }
       },
       "required": [
         "path"
       ],
       "additionalProperties": false,
-      "$schema": "http://json-schema.org/draft-07/schema#"
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "examples": [
+        {
+          "path": "D:/project"
+        }
+      ]
     },
     "annotations": {
       "title": "🌿 git status",
@@ -1152,41 +1568,62 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
   },
   {
     "name": "git_diff",
-    "description": "Get Git changes for a repository path. Select staged or unstaged changes as needed.",
+    "description": "Show Git changes for a repository.\n\nDefault is unstaged changes; staged=true selects staged changes. ref compares against a commit/branch. file restricts the patch; stat=true shows a summary; contextLines defaults to 3.\nFor large diffs narrow by file or use stat. Untracked files are not included in ordinary Git diff; locate them with git_status. Check the logical change once rather than after every edit.\n\nEXAMPLES (arguments):\n- {\"path\":\"D:/project\",\"stat\":true}\n- {\"path\":\"D:/project\",\"file\":\"src/index.ts\",\"contextLines\":3}\n- {\"path\":\"D:/project\",\"staged\":true}",
     "inputSchema": {
       "type": "object",
       "properties": {
         "path": {
           "type": "string",
-          "minLength": 1
+          "minLength": 1,
+          "description": "Absolute directory in the repository."
         },
         "staged": {
           "type": "boolean",
-          "default": false
+          "default": false,
+          "description": "Show staged changes, default false."
         },
         "ref": {
           "type": "string",
-          "minLength": 1
+          "minLength": 1,
+          "description": "Optional Git commit or branch for comparison."
         },
         "file": {
-          "type": "string"
+          "type": "string",
+          "description": "Optional file path filter."
         },
         "stat": {
           "type": "boolean",
-          "default": false
+          "default": false,
+          "description": "Summary instead of patch, default false."
         },
         "contextLines": {
           "type": "integer",
           "minimum": 0,
           "maximum": 50,
-          "default": 3
+          "default": 3,
+          "description": "Diff context lines, 0-50, default 3."
         }
       },
       "required": [
         "path"
       ],
       "additionalProperties": false,
-      "$schema": "http://json-schema.org/draft-07/schema#"
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "examples": [
+        {
+          "path": "D:/project",
+          "stat": true
+        },
+        {
+          "path": "D:/project",
+          "file": "src/index.ts",
+          "contextLines": 3
+        },
+        {
+          "path": "D:/project",
+          "staged": true
+        }
+      ]
     },
     "annotations": {
       "title": "🔀 git diff",
@@ -1195,10 +1632,13 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
   },
   {
     "name": "agent_status",
-    "description": "Get live active operations, memory, connection health and tool timings.",
+    "description": "Inspect the live agent's operations, memory, connection and tool timings.\n\nUse for diagnosing pending or slow operations. Not a persistent history service and not a prerequisite for ordinary file calls.\n\nEXAMPLES (arguments):\n- {}",
     "inputSchema": {
       "type": "object",
-      "properties": {}
+      "properties": {},
+      "examples": [
+        {}
+      ]
     },
     "annotations": {
       "readOnlyHint": true,
@@ -1207,21 +1647,27 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
   },
   {
     "name": "cancel_operation",
-    "description": "Request cancellation of an active operation using callId. Completed writes are not undone.",
+    "description": "Request cancellation of an active remote operation by call ID.\n\nUse the actual callId, not a PID or job ID. For a handed-off managed job use cancel_job. Cancellation cannot undo completed writes or guarantee reversal of side effects.\n\nEXAMPLES (arguments):\n- {\"callId\":\"<returned-call-id>\"}",
     "inputSchema": {
       "type": "object",
       "properties": {
         "callId": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 100
+          "maxLength": 100,
+          "description": "ID of the active operation."
         }
       },
       "required": [
         "callId"
       ],
       "additionalProperties": false,
-      "$schema": "http://json-schema.org/draft-07/schema#"
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "examples": [
+        {
+          "callId": "<returned-call-id>"
+        }
+      ]
     },
     "annotations": {
       "title": "🛑 cancel operation"
@@ -1229,17 +1675,17 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
   },
   {
     "name": "spawn_job",
-    "description": "Start a long-running command or native tool task. Returns a live job ID; use get_job or wait_jobs. Jobs do not persist after restart.",
+    "description": "Start a live job for longer command or native-tool work.\n\nSupply one command with optional cwd, or steps[] of up to 50 ordered commands/tool actions. Tool steps use tool and args. label/group identify jobs. By default a failed step stops the sequence.\ntimeout_ms is job lifetime (default 30 minutes, max 6 hours). Returns a live job ID; get_job and wait_jobs retrieve results. Jobs do not persist across restart. Prefer run_command for a routine command or native batch tools for ordinary edits.\n\nEXAMPLES (arguments):\n- {\"command\":\"pnpm build\",\"cwd\":\"D:/project\",\"label\":\"build\",\"timeout_ms\":300000}\n- {\"steps\":[{\"command\":\"pnpm lint\",\"cwd\":\"D:/project\"},{\"command\":\"pnpm test\",\"cwd\":\"D:/project\"}]}",
     "inputSchema": {
       "type": "object",
       "properties": {
         "command": {
           "type": "string",
-          "description": "One command; otherwise use steps."
+          "description": "One command, alternative to steps."
         },
         "cwd": {
           "type": "string",
-          "description": "Working directory for the command shortcut."
+          "description": "Working directory for single command."
         },
         "steps": {
           "type": "array",
@@ -1251,32 +1697,35 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
                   "command": {
                     "type": "string",
                     "minLength": 1,
-                    "description": "Shell command to run (non-interactive; stdin is closed)."
+                    "description": "Shell command."
                   },
                   "cwd": {
                     "type": "string",
-                    "description": "Working directory (absolute, inside allowed directories)."
+                    "description": "Step working directory."
                   },
                   "timeout_ms": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "Command timeout; defaults to remaining job time."
+                    "description": "Step timeout in ms."
                   },
                   "shell": {
-                    "type": "string"
+                    "type": "string",
+                    "description": "Available shell."
                   },
                   "raw": {
                     "type": "boolean",
-                    "description": "Bypass rtk output compression (full output)."
+                    "description": "Request raw output."
                   },
                   "maxOutputChars": {
                     "type": "integer",
                     "minimum": 1000,
-                    "maximum": 1000000
+                    "maximum": 1000000,
+                    "description": "Step output budget."
                   },
                   "label": {
                     "type": "string",
-                    "maxLength": 120
+                    "maxLength": 120,
+                    "description": "Optional step label."
                   }
                 },
                 "required": [
@@ -1290,17 +1739,18 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
                   "tool": {
                     "type": "string",
                     "minLength": 1,
-                    "description": "Name of any BRC tool, e.g. read_file, edit_block, start_search, git_diff, run_command."
+                    "description": "Exact native tool name."
                   },
                   "args": {
                     "type": "object",
                     "additionalProperties": {},
                     "default": {},
-                    "description": "Arguments for that tool, exactly as you would pass them directly."
+                    "description": "Arguments matching that tool schema."
                   },
                   "label": {
                     "type": "string",
-                    "maxLength": 120
+                    "maxLength": 120,
+                    "description": "Optional step label."
                   }
                 },
                 "required": [
@@ -1312,33 +1762,53 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
           },
           "minItems": 1,
           "maxItems": 50,
-          "description": "Sequence run in order: each item is {command, cwd?, timeout_ms?} or {tool, args}."
+          "description": "1-50 ordered command/tool steps."
         },
         "label": {
           "type": "string",
           "maxLength": 120,
-          "description": "Short job label."
+          "description": "Job label, max 120 characters."
         },
         "group": {
           "type": "string",
           "maxLength": 60,
-          "description": "Job control group."
+          "description": "Group identifier, max 60 characters."
         },
         "continue_on_error": {
           "type": "boolean",
           "default": false,
-          "description": "Keep running later steps after a failed step (default: stop)."
+          "description": "Continue after a failed step, default false."
         },
         "timeout_ms": {
           "type": "integer",
           "minimum": 1000,
           "maximum": 21600000,
           "default": 1800000,
-          "description": "Whole-job time limit (default 30 min, max 6 h)."
+          "description": "Job lifetime, 1000-21600000 ms, default 1800000."
         }
       },
       "additionalProperties": false,
-      "$schema": "http://json-schema.org/draft-07/schema#"
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "examples": [
+        {
+          "command": "pnpm build",
+          "cwd": "D:/project",
+          "label": "build",
+          "timeout_ms": 300000
+        },
+        {
+          "steps": [
+            {
+              "command": "pnpm lint",
+              "cwd": "D:/project"
+            },
+            {
+              "command": "pnpm test",
+              "cwd": "D:/project"
+            }
+          ]
+        }
+      ]
     },
     "annotations": {
       "title": "⚡ spawn job",
@@ -1349,55 +1819,65 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
   },
   {
     "name": "get_job",
-    "description": "Get status and output of a live job by ID.",
+    "description": "Get an existing job's status and available bounded output.\n\nUse a job ID returned by run_command, spawn_job or run_parallel. output_chars controls displayed output; step_offset and step_limit page step records. Use output continuation fields only when returned by the result.\nFor running jobs use wait_jobs or a later get_job. Inspect final status and exit codes. Missing/evicted output does not justify replaying a command.\n\nEXAMPLES (arguments):\n- {\"id\":\"<returned-job-id>\",\"output_chars\":8000}",
     "inputSchema": {
       "type": "object",
       "properties": {
         "id": {
           "type": "string",
-          "minLength": 1
+          "minLength": 1,
+          "description": "Live job ID."
         },
         "output_chars": {
           "type": "integer",
           "minimum": 200,
           "maximum": 32000,
-          "default": 8000
+          "default": 8000,
+          "description": "Output characters, 200-32000, default 8000."
         },
         "step_offset": {
           "type": "integer",
           "minimum": 0,
           "maximum": 50,
-          "default": 0
+          "default": 0,
+          "description": "Zero-based step offset, default 0."
         },
         "step_limit": {
           "type": "integer",
           "minimum": 1,
           "maximum": 20,
-          "default": 10
+          "default": 10,
+          "description": "Steps returned, 1-20, default 10."
         },
         "output_step": {
           "type": "integer",
           "minimum": 0,
           "maximum": 49,
-          "description": "Page retained output by step."
+          "description": "Step index for output pagination when supported."
         },
         "output_cursor": {
           "type": "string",
           "maxLength": 100,
-          "description": "start or nextCursor for new settled step output."
+          "description": "Returned output cursor when available."
         },
         "output_byte_offset": {
           "type": "integer",
           "minimum": 0,
           "default": 0,
-          "description": "Use nextByteOffset."
+          "description": "Returned output byte offset when available."
         }
       },
       "required": [
         "id"
       ],
       "additionalProperties": false,
-      "$schema": "http://json-schema.org/draft-07/schema#"
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "examples": [
+        {
+          "id": "<returned-job-id>",
+          "output_chars": 8000
+        }
+      ]
     },
     "annotations": {
       "title": "📋 get job",
@@ -1406,7 +1886,7 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
   },
   {
     "name": "wait_jobs",
-    "description": "Wait for existing job IDs to settle. Inspect returned status; do not start the same work twice.",
+    "description": "Wait for existing live jobs, returning current results.\n\nSelect ids or group. mode=all waits for all selected jobs; any returns when a selected job settles. timeout_ms bounds waiting, not the jobs' lifetimes.\nUse returned states. Do not restart work merely because waiting timed out or poll finished jobs.\n\nEXAMPLES (arguments):\n- {\"ids\":[\"<returned-job-id>\"],\"mode\":\"all\",\"timeout_ms\":10000}",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1415,11 +1895,11 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
           "items": {
             "type": "string"
           },
-          "description": "Job ids to wait for."
+          "description": "Existing job IDs."
         },
         "group": {
           "type": "string",
-          "description": "Wait for every job in this group."
+          "description": "Existing job group, alternative to ids."
         },
         "mode": {
           "type": "string",
@@ -1428,24 +1908,34 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
             "any"
           ],
           "default": "all",
-          "description": "all: return when every selected job is done. any: return as soon as one more finishes."
+          "description": "all or any, default all."
         },
         "timeout_ms": {
           "type": "integer",
           "minimum": 0,
           "maximum": 100000,
-          "default": 5000
+          "default": 5000,
+          "description": "Wait limit, 0-100000 ms, default 5000."
         },
         "output_chars": {
           "type": "integer",
           "minimum": 200,
           "maximum": 50000,
           "default": 3000,
-          "description": "Output characters per step."
+          "description": "Characters per step, 200-50000, default 3000."
         }
       },
       "additionalProperties": false,
-      "$schema": "http://json-schema.org/draft-07/schema#"
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "examples": [
+        {
+          "ids": [
+            "<returned-job-id>"
+          ],
+          "mode": "all",
+          "timeout_ms": 10000
+        }
+      ]
     },
     "annotations": {
       "title": "⏳ wait jobs",
@@ -1454,7 +1944,7 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
   },
   {
     "name": "cancel_job",
-    "description": "Cancel an existing job. Does not undo completed steps.",
+    "description": "Cancel queued or running jobs.\n\nSelect ids or group. all=true cancels every queued/running job; only use when that is intended. Completed effects are not undone. Check the resulting status before restarting any work.\n\nEXAMPLES (arguments):\n- {\"ids\":[\"<returned-job-id>\"]}",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1462,19 +1952,28 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
           "type": "array",
           "items": {
             "type": "string"
-          }
+          },
+          "description": "Job identifiers to cancel."
         },
         "group": {
-          "type": "string"
+          "type": "string",
+          "description": "Job group to cancel."
         },
         "all": {
           "type": "boolean",
           "default": false,
-          "description": "Cancel every queued or running job."
+          "description": "Cancel all queued/running jobs, default false."
         }
       },
       "additionalProperties": false,
-      "$schema": "http://json-schema.org/draft-07/schema#"
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "examples": [
+        {
+          "ids": [
+            "<returned-job-id>"
+          ]
+        }
+      ]
     },
     "annotations": {
       "title": "🚫 cancel job",
@@ -1484,13 +1983,14 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
   },
   {
     "name": "read_images",
-    "description": "Read resized image previews or a contact sheet for selected image paths. Originals remain unchanged.",
+    "description": "Inspect local images using bounded previews, metadata or contact sheets.\n\npath selects an allowed root. mode=list enumerates images, metadata inspects selected files, previews returns resized images, and sheet combines selected previews. files selects up to 12; offset/limit page listings, maxDimension bounds resolution. Originals are unchanged.\nIf an image is omitted or too large, narrow the selection. Use read_file for a single supported image when appropriate.\n\nEXAMPLES (arguments):\n- {\"path\":\"D:/project/assets\",\"mode\":\"list\",\"limit\":30}\n- {\"path\":\"D:/project/assets\",\"mode\":\"previews\",\"files\":[\"logo.png\",\"hero.jpg\"],\"maxDimension\":800}",
     "inputSchema": {
       "type": "object",
       "properties": {
         "path": {
           "type": "string",
-          "minLength": 1
+          "minLength": 1,
+          "description": "Allowed root directory."
         },
         "mode": {
           "type": "string",
@@ -1500,7 +2000,8 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
             "previews",
             "sheet"
           ],
-          "default": "list"
+          "default": "list",
+          "description": "list, metadata, previews or sheet; default list."
         },
         "files": {
           "type": "array",
@@ -1509,31 +2010,51 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
             "minLength": 1
           },
           "maxItems": 12,
-          "default": []
+          "default": [],
+          "description": "Selected paths inside root, up to 12."
         },
         "offset": {
           "type": "integer",
           "minimum": 0,
-          "default": 0
+          "default": 0,
+          "description": "Listing offset, default 0."
         },
         "limit": {
           "type": "integer",
           "minimum": 1,
           "maximum": 200,
-          "default": 60
+          "default": 60,
+          "description": "Listing count, 1-200, default 60."
         },
         "maxDimension": {
           "type": "integer",
           "minimum": 128,
           "maximum": 1600,
-          "default": 960
+          "default": 960,
+          "description": "Preview resolution limit, 128-1600 pixels, default 960."
         }
       },
       "required": [
         "path"
       ],
       "additionalProperties": false,
-      "$schema": "http://json-schema.org/draft-07/schema#"
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "examples": [
+        {
+          "path": "D:/project/assets",
+          "mode": "list",
+          "limit": 30
+        },
+        {
+          "path": "D:/project/assets",
+          "mode": "previews",
+          "files": [
+            "logo.png",
+            "hero.jpg"
+          ],
+          "maxDimension": 800
+        }
+      ]
     },
     "annotations": {
       "readOnlyHint": true,
@@ -1542,22 +2063,29 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
   },
   {
     "name": "list_plugin_tools",
-    "description": "List tools available from installed and enabled plugins. Inspect a plugin's actual schema before calling an unfamiliar method.",
+    "description": "Discover tools from installed and enabled plugins on the selected device.\n\nOmit plugin to inspect installed plugins or provide its known ID to inspect specific tools. refresh=true requests fresh discovery after a change. Reuse already discovered schemas.\nInvoke with call_plugin_tool using the exact tool name and arguments. Discover uninstalled plugins with search_mcp_registry; installation requires owner approval.\n\nEXAMPLES (arguments):\n- {}\n- {\"plugin\":\"<installed-plugin-id>\",\"refresh\":true}",
     "inputSchema": {
       "type": "object",
       "properties": {
         "plugin": {
           "type": "string",
-          "description": "Plugin id. Omit to list all plugins; pass one to get its tools with full input schemas."
+          "description": "Optional installed plugin ID."
         },
         "refresh": {
           "type": "boolean",
           "default": false,
-          "description": "Re-read the tool list from the running plugin instead of the cache."
+          "description": "Refresh discovery, default false."
         }
       },
       "additionalProperties": false,
-      "$schema": "http://json-schema.org/draft-07/schema#"
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "examples": [
+        {},
+        {
+          "plugin": "<installed-plugin-id>",
+          "refresh": true
+        }
+      ]
     },
     "annotations": {
       "title": "🧩 list plugin tools",
@@ -1566,25 +2094,25 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
   },
   {
     "name": "call_plugin_tool",
-    "description": "Call one tool on an installed, enabled plugin by plugin ID, tool name and arguments. Plugin permissions apply.",
+    "description": "Invoke a tool from an installed and enabled plugin.\n\nUse the exact plugin ID and tool name returned by list_plugin_tools, and arguments conforming to that tool's schema. Plugin permissions apply.\nIf unavailable or denied, report the actual status. Do not repeatedly discover unchanged schemas or blindly retry uncertain side effects.\n\nEXAMPLES (arguments):\n- {\"plugin\":\"<installed-plugin-id>\",\"tool\":\"<discovered-tool-name>\",\"args\":{}}",
     "inputSchema": {
       "type": "object",
       "properties": {
         "plugin": {
           "type": "string",
           "minLength": 1,
-          "description": "Plugin id, from list_plugin_tools."
+          "description": "Installed enabled plugin ID."
         },
         "tool": {
           "type": "string",
           "minLength": 1,
-          "description": "Tool name inside that plugin."
+          "description": "Exact discovered tool name."
         },
         "args": {
           "type": "object",
           "additionalProperties": {},
           "default": {},
-          "description": "Arguments, following the tool's input schema from list_plugin_tools."
+          "description": "Arguments matching the plugin's input schema."
         }
       },
       "required": [
@@ -1592,7 +2120,14 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
         "tool"
       ],
       "additionalProperties": false,
-      "$schema": "http://json-schema.org/draft-07/schema#"
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "examples": [
+        {
+          "plugin": "<installed-plugin-id>",
+          "tool": "<discovered-tool-name>",
+          "args": {}
+        }
+      ]
     },
     "annotations": {
       "title": "🔌 call plugin tool",
@@ -1603,7 +2138,7 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
   },
   {
     "name": "run_parallel",
-    "description": "Run independent native tool calls or commands concurrently. Use read_multiple_files for known file reads and edit_files/workspace_batch for file writes. Never overlap writes to the same file. Follow returned live job IDs.",
+    "description": "Execute independent native actions concurrently, with optional explicit dependencies.\n\ncalls[] contains 1-50 command or native-tool actions. depends_on contains earlier zero-based indices. A dependent action starts only after all prerequisites succeed; failed prerequisites skip dependent work.\nmax_concurrency selects 1-6 actions (default 6, adjusted to capacity). timeout_ms defaults to 90000, max 100000. Unfinished work continues as live jobs. Results remain associated with input order; output_chars bounds each result.\nUse read_multiple_files for known reads, edit_files/workspace_batch for ordinary multi-file edits. Use run_parallel when independent mixed tools or commands actually benefit. Never overlap writes to the same path. Inspect statuses before repeating any failed or unfinished work.\n\nEXAMPLES (arguments):\n- {\"calls\":[{\"command\":\"git status --short\",\"cwd\":\"D:/project\"},{\"command\":\"node --version\",\"cwd\":\"D:/project\"}],\"max_concurrency\":2}\n- {\"calls\":[{\"tool\":\"edit_block\",\"args\":{\"file_path\":\"D:/project/src/a.ts\",\"old_string\":\"x = 1\",\"new_string\":\"x = 2\"}},{\"command\":\"pnpm test\",\"cwd\":\"D:/project\",\"depends_on\":[0]}],\"max_concurrency\":2}",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1617,32 +2152,35 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
                   "command": {
                     "type": "string",
                     "minLength": 1,
-                    "description": "Shell command to run (non-interactive; stdin is closed)."
+                    "description": "Shell command."
                   },
                   "cwd": {
                     "type": "string",
-                    "description": "Working directory (absolute, inside allowed directories)."
+                    "description": "Working directory."
                   },
                   "timeout_ms": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "Command timeout; defaults to remaining job time."
+                    "description": "Command timeout in ms."
                   },
                   "shell": {
-                    "type": "string"
+                    "type": "string",
+                    "description": "Installed shell."
                   },
                   "raw": {
                     "type": "boolean",
-                    "description": "Bypass rtk output compression (full output)."
+                    "description": "Request raw output."
                   },
                   "maxOutputChars": {
                     "type": "integer",
                     "minimum": 1000,
-                    "maximum": 1000000
+                    "maximum": 1000000,
+                    "description": "Command output budget."
                   },
                   "label": {
                     "type": "string",
-                    "maxLength": 120
+                    "maxLength": 120,
+                    "description": "Optional short label."
                   },
                   "depends_on": {
                     "type": "array",
@@ -1652,7 +2190,8 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
                       "maximum": 49
                     },
                     "maxItems": 20,
-                    "default": []
+                    "default": [],
+                    "description": "Earlier zero-based indices that must succeed."
                   }
                 },
                 "required": [
@@ -1666,20 +2205,22 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
                   "tool": {
                     "type": "string",
                     "minLength": 1,
-                    "description": "Name of any BRC tool, e.g. read_file, edit_block, start_search, git_diff, run_command."
+                    "description": "Native tool name."
                   },
                   "args": {
                     "type": "object",
                     "additionalProperties": {},
                     "default": {},
-                    "description": "Arguments for that tool, exactly as you would pass them directly."
+                    "description": "Arguments for the selected tool."
                   },
                   "label": {
                     "type": "string",
-                    "maxLength": 120
+                    "maxLength": 120,
+                    "description": "Optional short label."
                   },
                   "depends_on": {
-                    "$ref": "#/properties/calls/items/anyOf/0/properties/depends_on"
+                    "$ref": "#/properties/calls/items/anyOf/0/properties/depends_on",
+                    "description": "Earlier zero-based indices that must succeed."
                   }
                 },
                 "required": [
@@ -1691,34 +2232,70 @@ export const BUNDLED_AGENT_TOOL_CATALOG: ToolDefinition[] = [
           },
           "minItems": 1,
           "maxItems": 50,
-          "description": "Items execute concurrently when independent; optional depends_on:[0,1] names earlier zero-based call indices. Dependent calls start only when all prerequisites succeed."
+          "description": "1-50 command or native-tool actions."
         },
         "max_concurrency": {
           "type": "integer",
           "minimum": 1,
           "maximum": 6,
-          "default": 6
+          "default": 6,
+          "description": "Parallel capacity, 1-6, default 6."
         },
         "timeout_ms": {
           "type": "integer",
           "minimum": 1000,
           "maximum": 100000,
           "default": 90000,
-          "description": "How long to wait for results. Calls still running then continue as background jobs."
+          "description": "Wait limit, 1000-100000 ms, default 90000."
         },
         "output_chars": {
           "type": "integer",
           "minimum": 200,
           "maximum": 50000,
           "default": 4000,
-          "description": "Max output characters shown per call."
+          "description": "Per-action output chars, 200-50000, default 4000."
         }
       },
       "required": [
         "calls"
       ],
       "additionalProperties": false,
-      "$schema": "http://json-schema.org/draft-07/schema#"
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "examples": [
+        {
+          "calls": [
+            {
+              "command": "git status --short",
+              "cwd": "D:/project"
+            },
+            {
+              "command": "node --version",
+              "cwd": "D:/project"
+            }
+          ],
+          "max_concurrency": 2
+        },
+        {
+          "calls": [
+            {
+              "tool": "edit_block",
+              "args": {
+                "file_path": "D:/project/src/a.ts",
+                "old_string": "x = 1",
+                "new_string": "x = 2"
+              }
+            },
+            {
+              "command": "pnpm test",
+              "cwd": "D:/project",
+              "depends_on": [
+                0
+              ]
+            }
+          ],
+          "max_concurrency": 2
+        }
+      ]
     },
     "annotations": {
       "title": "🔗 run parallel",

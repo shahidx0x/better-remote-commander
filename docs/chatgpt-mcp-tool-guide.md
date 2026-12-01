@@ -11,3 +11,7 @@ Use run_command for ordinary commands, start_process for interactive terminal se
 Code Mode, sandbox, project harness and worker coordination are no longer part of the production catalog. Core harness implementations and the QuickJS dependency have been removed. Existing local configuration, pairing credentials and plugins are preserved.
 
 The shared native-tools.ts and native-descriptions.ts files define the catalog, descriptions and icons. The catalog generator verifies the expected 36 agent tools. Build the agent and relay, deploy the relay, restart the local agent and refresh the MCP client after updating.
+
+## Tool descriptions and examples
+
+The shared `native-descriptions.ts` is the single source for the detailed model-facing descriptions, parameter help and JSON examples for all 39 tools. The structure and common-tool guidance were adapted from the installed Desktop Commander v0.3.4 MIT-licensed catalog. BRC-specific limits, grouped edits, direct writes, AST-grep and job behavior are documented as implemented, not copied from incompatible upstream features. Keep tool names and validation unchanged when updating documentation. Regenerate the bundled catalog after editing these definitions. Examples use illustrative paths and IDs, not real resources.
