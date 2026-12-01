@@ -40,7 +40,7 @@ import {AgentError,failure} from '../runtime/errors.js';
 import {linkCallJobs} from '../runtime/call-outcomes.js';
 import {adaptiveTaskConcurrency} from '../runtime/task-parallelism.js';
 import {MAX_LIGHTWEIGHT_PARALLELISM,lightweightConcurrencyLimit} from '../runtime/parallel-capacity.js';
-import {systemPressureStatus} from '../runtime/system-pressure.js';
+import {systemPressureStatus,heavyConcurrencyLimit} from '../runtime/system-pressure.js';
 import {taskFingerprint} from '../runtime/read-only-coalescer.js';
 
 // ---------------------------------------------------------------------------
@@ -51,11 +51,10 @@ const DEFAULT_WAIT_MS = 5_000;
 const DEFAULT_JOB_TIMEOUT_MS = 30 * 60_000;
 const MAX_JOB_TIMEOUT_MS = 6 * 60 * 60_000;
 // At most six lightweight workers, scaled down by hardware and pressure. A separate
-// heavy-work gate below permits only one CPU-heavy job at a time.
+// heavy-work gate below permits at most two independent CPU-heavy jobs when headroom permits.
 const HARDWARE_WORKER_LIMIT = lightweightConcurrencyLimit();
 const MAX_CONCURRENT_JOBS = HARDWARE_WORKER_LIMIT;
 const MAX_QUEUED_JOBS = 64;
-const MAX_CONCURRENT_HEAVY_JOBS = 1;
 const MAX_STORED_STEP_OUTPUT = 16_000;
 const KEEP_IN_MEMORY = 32;
 const MAX_MCP_JOB_OUTPUT = 128_000;
@@ -509,7 +508,7 @@ function fileIoConflicts(
   return false;
 }
 
-/** Commands and explicitly expensive tools share one serialized CPU-heavy lane. */
+/** Commands and explicitly expensive tools share a bounded pressure-aware CPU lane. */
 function isHeavyJob(job: Job): boolean {
   if (job.steps.length > 1 && job.steps.some(step => 'tool' in step && MUTATING_FILE_IO_TOOLS.has(step.tool))) return true;
   return job.steps.some(step => {
@@ -520,7 +519,7 @@ function isHeavyJob(job: Job): boolean {
   });
 }
 
-/** Pooled jobs share bounded, pressure-aware slots; at most one may be CPU-heavy. */
+/** Pooled jobs share bounded, pressure-aware slots; one or two may be CPU-heavy according to pressure. */
 function enqueue(job: Job): void {
   queue.push(job);
   pump();
@@ -567,7 +566,7 @@ function pump(): void {
         if(predecessors.some(item=>item&&!isFinished(item)))continue;
       }
       const heavy = isHeavyJob(candidate);
-      if (heavy && runningHeavy >= MAX_CONCURRENT_HEAVY_JOBS) continue;
+      if (heavy && runningHeavy >= heavyConcurrencyLimit()) continue;
       const access = jobFileIoAccess(candidate);
       if (access && runningFileIo.some(active => fileIoConflicts(access, active.access))) continue;
       if (candidate.group && candidate.groupConcurrency &&
@@ -1221,7 +1220,7 @@ export function buildJobToolDefinitions(): ToolDefinition[] {
         'Run independent tool calls/shell commands concurrently, or add explicit depends_on:[0,1] zero-based earlier indices for a bounded dependency-aware workflow. A dependent call runs ONLY after every predecessor succeeds. Failed or interrupted predecessors skip dependent commands and writes without execution.',
         'Up to six lightweight workers run globally when CPU/RAM and load allow; moderate/high/critical pressure reduces admission to 3/2/1. Only one CPU-heavy command/build/check runs at a time.',
         'Use it for independent reads, file operations on separate paths, searches and lightweight checks.',
-        'Heavy builds/tests/commands are serialized; lightweight reads can finish while a heavy job continues.',
+        'Independent commands may overlap when there is adequate CPU and RAM headroom; otherwise they run serially. Use dependencies for commands that must run in order.',
         'Each item is {tool,args,depends_on?:number[]} or {command,cwd?,timeout_ms?,depends_on?:number[]}. Dependencies reference earlier array items only. No model, hidden retries, or invented arguments.',
         'Results come back in input order, with bounded output and an explicit group for follow-up. Do not run writes to the same file concurrently. Items still running at timeout_ms (default 90s, max 100s) continue as',
         'background jobs; collect them with wait_jobs({group}). Heavy jobs are serialized; independent light work can run alongside them. Total combined reply is capped at 128K characters.',
@@ -1234,10 +1233,10 @@ export function buildJobToolDefinitions(): ToolDefinition[] {
       description: [
         'Start a background worker job on this device and return its id immediately.',
         'Use for work that takes longer than one call (builds, test suites, installs, long scripts) or to run several',
-        'workstreams: spawn one job per piece, then call wait_jobs. Up to six hardware/load-adapted lightweight workers run globally; only one CPU-heavy job runs at a time. A job is either a single "command"',
+        'workstreams: spawn one job per piece, then call wait_jobs. Up to six hardware/load-adapted lightweight workers run globally; one or two CPU-heavy jobs run according to live pressure. A job is either a single "command"',
         'or "steps": a list run in order, each {command, cwd?, timeout_ms?} or {tool, args} (e.g. edit_block then run tests).',
         'A failed step stops the job unless continue_on_error=true. Jobs are not limited by the 2-minute call timeout',
-        `(default limit ${DEFAULT_JOB_TIMEOUT_MS / 60_000} min, max 6 h). Up to ${MAX_CONCURRENT_JOBS} jobs run at once; CPU-heavy jobs are serialized and light reads may run beside one heavy job.`,
+        `(default limit ${DEFAULT_JOB_TIMEOUT_MS / 60_000} min, max 6 h). Up to ${MAX_CONCURRENT_JOBS} jobs run at once; CPU-heavy jobs are bounded to one or two, with serial fallback under pressure.`,
         'Give related jobs the same "group" to wait for or cancel them together.',
       ].join('\n'),
       inputSchema: zodToJsonSchema(SpawnJobArgsSchema),

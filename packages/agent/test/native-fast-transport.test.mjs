@@ -50,6 +50,15 @@ test('native fast profile: real MCP reads, grouped direct writes and AST-grep',{
   const limitPath=path.join(project,'limit.txt'),limitText=Array.from({length:2500},(_,i)=>'line '+i).join('\n');
   await fs.writeFile(limitPath,limitText);
   const first=ok(await tool('read_file',{path:limitPath}));assert.equal(first.structuredContent.read.returnedLines,3);
+  assert.equal(first.structuredContent.read.rangeComplete,true);
+  assert.equal(first.structuredContent.read.truncated,false);
+  assert.equal(first.structuredContent.read.hasMoreLines,true);
+  assert.equal(first.structuredContent.read.fileComplete,false);
+  const requested=ok(await tool('read_multiple_files',{files:[{path:limitPath,offset:100,length:8},{path:limitPath,offset:200,length:8}]}));
+  assert.equal(requested.structuredContent.batch.truncated,false);
+  assert.equal(requested.structuredContent.batch.more,true);
+  assert.ok(requested.structuredContent.batch.continuations.every(c=>c.reason.includes('only if needed')));
+  assert.match(requested.content.map(c=>c.text).join('\n'),/line 107/);
   ok(await tool('set_config_value',{key:'fileReadLineLimit',value:2500}));
   const largeRead=ok(await tool('read_file',{path:limitPath}));assert.equal(largeRead.structuredContent.read.returnedLines,2500);
   const batchRead=ok(await tool('read_multiple_files',{paths:[limitPath]}));assert.ok(batchRead.content.some(c=>c.text?.includes('line 2499')));
@@ -69,6 +78,7 @@ test('native fast profile: real MCP reads, grouped direct writes and AST-grep',{
   const boundedSource=bounded.structuredContent.sourceResults[0];
   assert.equal(boundedSource.wrapperTruncated,false);
   assert.equal(boundedSource.read.outputTruncated,true);
+  assert.equal(boundedSource.read.rangeComplete,false);
   assert.ok(boundedSource.read.next.args.offset>0);
   const nextPage=ok(await tool(boundedSource.read.next.tool,boundedSource.read.next.args));
   assert.ok(nextPage.content.some(c=>c.text?.includes('line '+boundedSource.read.next.args.offset)));

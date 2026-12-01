@@ -275,7 +275,7 @@ RECOMMENDATION: For large search/replace operations, consider breaking them into
         return {
             content: [{
                 type: "text",
-                text: `${statusLine}${previewContent.slice(0,4000)}${previewContent.length>4000?"\n[Preview truncated]":""}${committedHash?"\nCOMMITTED_SHA256: "+committedHash:""}`
+                text: `${newContent!==content?"Successfully applied "+expectedReplacements+" exact replacement(s).":"No change required; replacement already matches source."}\n\n${statusLine}${previewContent.slice(0,4000)}${previewContent.length>4000?"\n[Preview truncated]":""}${committedHash?"\nCOMMITTED_SHA256: "+committedHash:""}`
             }],
             structuredContent: {
                 path:validPath,...(hashMode?{sha256:committedHash,sourceSha256:originalHash}:{}),

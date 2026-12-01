@@ -80,7 +80,9 @@ test('parallel file I/O allows disjoint paths but serializes overlapping and hea
 // (CI runners can be slow to start processes).
 const stampCmd = (ms, tag) => `node -e "console.log('${tag}S'+Date.now());setTimeout(()=>console.log('${tag}E'+Date.now()),${ms})"`;
 
-test('run_parallel serializes heavy commands and keeps input order', async () => {
+test('run_parallel serializes heavy commands under explicit single-command policy and keeps input order', async t => {
+  const previous=process.env.BRC_MAX_HEAVY_JOBS;process.env.BRC_MAX_HEAVY_JOBS='1';
+  t.after(()=>{if(previous===undefined)delete process.env.BRC_MAX_HEAVY_JOBS;else process.env.BRC_MAX_HEAVY_JOBS=previous;});
   const r = await callTool('run_parallel', { calls: [
     { command: stampCmd(700, 'A'), label: 'A' },
     { command: stampCmd(700, 'B'), label: 'B' },

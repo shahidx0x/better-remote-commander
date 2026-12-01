@@ -30,7 +30,7 @@ const totalMemoryBytes = os.totalmem();
 const freeMemoryBytes = os.freemem();
 const profile: ResourceProfile = 'normal';
 const selection: ResourceProfileStatus['selection'] = 'automatic';
-const reason = 'normal mode is enforced on every PC; legacy responsive/auto overrides are ignored; lightweight workers scale by CPU/RAM up to six, shrink under pressure, and CPU-heavy tasks are serialized';
+const reason = 'normal mode is enforced on every PC; legacy responsive/auto overrides are ignored; lightweight workers scale by CPU/RAM up to six, shrink under pressure, and independent heavy jobs may overlap at most two when the machine has sufficient headroom';
 
 // Normalize stale launcher settings before any other runtime module is evaluated.
 process.env.BRC_RESOURCE_PROFILE = profile;

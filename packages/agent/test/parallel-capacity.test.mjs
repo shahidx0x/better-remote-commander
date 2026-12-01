@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import os from 'node:os';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import {lightweightHardwareLimit,pressureConcurrencyLimit} from '../dist/runtime/parallel-capacity.js';
+import {lightweightHardwareLimit,pressureConcurrencyLimit,heavyHardwareLimit} from '../dist/runtime/parallel-capacity.js';
 
 const scratch=await fs.mkdtemp(path.join(os.tmpdir(),'brc-parallel-capacity-'));
 process.env.BRC_HOME=scratch;process.env.BRC_ERROR_LOG='0';process.env.BRC_LOG_LEVEL='silent';
@@ -22,6 +22,10 @@ test('normal/moderate/high/critical load caps lightweight work at 6/3/2/1 withou
  assert.deepEqual(['normal','warm','high','critical'].map(level=>pressureConcurrencyLimit(level,2)),[2,2,2,1]);
 });
 
+test('adaptive command limit is two only with desktop CPU and RAM headroom',()=>{
+ assert.equal(heavyHardwareLimit(16,32*GiB,12*GiB,.2,'normal'),2);
+ for(const [cpu,total,free,load,level,configured] of [[8,32,12,.2,'normal',2],[16,8,5,.2,'normal',2],[16,32,3,.2,'normal',2],[16,32,5,.2,'normal',2],[16,32,12,.6,'normal',2],[16,32,12,.2,'warm',2],[16,32,12,.2,'high',2],[16,32,12,.2,'critical',2],[16,32,12,.2,'normal',1]])assert.equal(heavyHardwareLimit(cpu,total*GiB,free*GiB,load,level,configured),1);
+});
 test('transport admits six light calls, then lowers admission without cancelling in-flight work',async()=>{
  let limit=6,entered=0;
  const scheduler=new OperationScheduler(6,16,()=>limit);
@@ -54,5 +58,5 @@ test('real pressure sampler and task policy apply six-to-one limits and respect 
  const single=adaptiveTaskConcurrency(calls.slice(0,1));
  assert.equal(single.available,6,'available capacity must not shrink to the submitted call count');
  assert.equal(single.effective,1,'capacity must not invent additional work');
- assert.equal(adaptiveTaskConcurrency([{tool:'run_command',args:{command:'pnpm build'}},{tool:'run_project_checks'}],6).effective,1);
+ const prev=process.env.BRC_MAX_HEAVY_JOBS;process.env.BRC_MAX_HEAVY_JOBS='1';try{assert.equal(adaptiveTaskConcurrency([{tool:'run_command',args:{command:'pnpm build'}},{tool:'run_project_checks'}],6).effective,1);}finally{if(prev===undefined)delete process.env.BRC_MAX_HEAVY_JOBS;else process.env.BRC_MAX_HEAVY_JOBS=prev;}
 });

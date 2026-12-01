@@ -58,7 +58,7 @@ export const KillProcessArgsSchema = z.object({
 // Filesystem tools schemas
 export const ReadFileArgsSchema = z.object({
   path: z.string().min(1),
-  maxChars:z.number().int().min(1000).max(128000).optional().describe('Model-facing text budget, default 64000 characters. Follow read.next for contiguous pages; opt in to larger context only when needed.'),
+  maxChars:z.number().int().min(1000).max(128000).optional().describe('Model-facing text budget, default 64000 characters. A complete requested range needs no follow-up. Use read.next only for needed missing lines.'),
   isUrl: z.boolean().optional().default(false),
   offset: z.number().int().optional().default(0),
   length: z.number().int().min(1).max(20000).optional(),
@@ -251,7 +251,7 @@ export const StartSearchArgsSchema = z.object({
   ignoreCase: z.boolean().optional().default(true),
   maxResults: z.number().optional(),
   includeHidden: z.boolean().optional().default(false),
-  contextLines: z.number().optional().default(5),
+  contextLines: z.number().optional().default(2),
   includeSource: z.boolean().optional().default(true), // Ripgrep surrounding context only; no second read or hash.
   timeout_ms: z.number().optional(), // Match process naming convention
   earlyTermination: z.boolean().optional(), // Stop search early when exact filename match is found (default: true for files, false for content)

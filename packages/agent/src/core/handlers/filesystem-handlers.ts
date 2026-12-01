@@ -363,9 +363,9 @@ export async function handleReadMultipleFiles(args: unknown): Promise<ServerResu
             const page=boundReadText(r.content,r.path,entry.offset,entry.length,
                 Math.max(1000,Math.min(128000,charsRemaining-label.length-500)));
             addText(label+page.text);
-            if(page.read.truncated){
-                truncated=true;
-                continuations.push({path:r.path,reason:page.read.characterTruncated?'A source line exceeds the text budget':'More source lines exist',next:page.read.next});
+            if(page.read.truncated||page.read.hasMoreLines){
+                if(page.read.truncated)truncated=true;
+                continuations.push({path:r.path,reason:page.read.characterTruncated?'A source line exceeds the text budget':page.read.truncated?'Requested range was cut by the output budget':'Requested range returned; more lines available only if needed',next:page.read.next});
             }
             continue;
         }
@@ -412,7 +412,7 @@ export async function handleReadMultipleFiles(args: unknown): Promise<ServerResu
     return { content: items, structuredContent:{
         batch:{truncated,more:continuations.length>0,continuations,
             omitted: [...omissions.entries()].map(([i,reason])=>({path:requested[i].path,reason})),
-            next:truncated?'Read each returned continuation or retry with narrower files/ranges; do not treat cut content as complete.':null}
+            next:truncated?'Some requested content was omitted or cut. Read only the missing relevant ranges, not every available continuation.':null}
     } };
 }
 

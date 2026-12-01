@@ -59,7 +59,7 @@ if errorlevel 1 (
 title Better Remote Commander - Local Agent
 rem Keep a local, bounded failure-only log unless the owner explicitly opts out.
 if not defined BRC_ERROR_LOG set "BRC_ERROR_LOG=1"
-rem Responsive profile: fast native commands + concurrent I/O, without parallel CPU-heavy jobs.
+rem Responsive profile: bounded native I/O and adaptive heavy-job concurrency.
 set "BRC_RESOURCE_PROFILE=responsive"
 rem Rolling activity in RAM; full disk tool transcript is opt-in.
 if not defined BRC_TOOL_HISTORY set "BRC_TOOL_HISTORY=0"
@@ -79,7 +79,7 @@ if errorlevel 1 (
   if "%~1"=="" pause
   exit /b 2
 )
-echo [BRC] Starting responsive agent: up to 6 hardware/load-adapted I/O calls, 1 heavy job...
+echo [BRC] Starting responsive agent: up to 6 hardware/load-adapted I/O calls, 1-2 heavy jobs...
 echo [BRC] Controls: M settings, S status, L activity, V verbose
 if "%~1"=="" (
   start "" /b /normal /wait node "%BRC_ROOT%packages\agent\dist\cli.js" --auto-connect

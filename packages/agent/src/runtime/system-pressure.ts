@@ -2,7 +2,7 @@
  * No user data, paths, commands, or outputs are stored. Samples stay in RAM only.
  */
 import os from 'node:os';
-import {pressureConcurrencyLimit} from './parallel-capacity.js';
+import {pressureConcurrencyLimit,heavyHardwareLimit} from './parallel-capacity.js';
 
 type PressureLevel='normal'|'warm'|'high'|'critical';
 interface CpuTotals {idle:number;total:number}
@@ -81,4 +81,12 @@ export function systemPressureStatus(){
     suggestedSafeParallelism:pressureConcurrencyLimit(level),
     policy:'RAM-only pressure sampler. Capacity shrinks under sustained CPU use, low free memory, or event-loop lag; it grows again automatically when pressure clears.',
   };
+}
+
+export function heavyConcurrencyLimit(){
+ const pressure=systemPressureStatus();
+ const cpu=typeof os.availableParallelism==='function'?os.availableParallelism():os.cpus().length;
+ // An uninitialized CPU sample must not be treated as an idle machine.
+ return pressure.sampling.samples===0?1:heavyHardwareLimit(cpu,pressure.memory.totalBytes,pressure.memory.freeBytes,
+   pressure.cpuUtilization,pressure.level,process.env.BRC_MAX_HEAVY_JOBS==='1'?1:2);
 }

@@ -8,7 +8,7 @@
  */
 import {AgentError} from './errors.js';
 import {enabledByDefault} from './feature-defaults.js';
-import {systemPressureStatus} from './system-pressure.js';
+import {systemPressureStatus,heavyConcurrencyLimit} from './system-pressure.js';
 
 const DEFAULT_WAIT_MS=10000;
 interface Waiter {
@@ -112,7 +112,8 @@ export class CommandCpuAdmission {
     });
   }
 }
-export const commandCpuAdmission=new CommandCpuAdmission();
+export const commandCpuAdmission=new CommandCpuAdmission(
+ ()=>enabledByDefault('BRC_SHARED_CPU_BUDGET'),2,'CPU: commands and parsers',24,heavyConcurrencyLimit);
 export const searchIoAdmission=new CommandCpuAdmission(
   ()=>enabledByDefault('BRC_SHARED_IO_BUDGET'),2,'I/O: ripgrep sessions',16,
   ()=>['high','critical'].includes(systemPressureStatus().level)?1:2);

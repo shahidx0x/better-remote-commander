@@ -20,3 +20,12 @@ export function pressureConcurrencyLimit(level:ParallelPressure,hardwareLimit=li
   const cap=level==='normal'?MAX_LIGHTWEIGHT_PARALLELISM:level==='warm'?3:level==='high'?2:1;
   return Math.max(1,Math.min(hardwareLimit,cap));
 }
+
+/** Two independent command jobs only when a large desktop has spare resources.
+ * This is admission control, not a hard OS CPU quota. Respect owner opt-down.
+ */
+export function heavyHardwareLimit(cpuParallelism:number,totalBytes:number,freeBytes:number,cpuUtilization:number,level:ParallelPressure,configured=2):number {
+  if(configured<2||level!=='normal'||cpuParallelism<12||totalBytes<16*GiB||
+    freeBytes<4*GiB||freeBytes/totalBytes<0.18||cpuUtilization>=0.50)return 1;
+  return 2;
+}

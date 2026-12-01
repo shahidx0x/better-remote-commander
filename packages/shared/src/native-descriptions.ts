@@ -39,7 +39,7 @@ const DOCS:Record<string,ToolDoc>={
     "purpose": "Read contents from an authorized file or URL without starting a shell command.",
     "details": [
       "PAGINATION: offset=0 reads from the beginning; positive offsets are zero-based; negative offsets select a tail. length defaults to fileReadLineLimit (normally 1000). Negative text offsets select the requested tail; the character budget still applies.",
-      "OUTPUT: maxChars defaults to 64000, maximum 128000. Inspect returned read metadata for truncation and next. Request enough relevant lines in one call and continue only when more context is needed.",
+      "OUTPUT: maxChars defaults to 64000, maximum 128000. Inspect rangeComplete and outputTruncated. A complete requested range is successful even if more lines exist elsewhere; next is optional unless missing context is needed.",
       "FORMATS: text uses lines; PDF uses zero-based pages (default 3, max 5 per call); images return viewable content; Excel uses sheet and A1 range. DOCX supports document text and XML views through the document handler. For a URL set isUrl=true.",
       "Use read_multiple_files for several known paths. Use search for unknown paths or locations. Prefer absolute paths appropriate to the selected device."
     ],
@@ -80,7 +80,7 @@ const DOCS:Record<string,ToolDoc>={
     "purpose": "Read multiple known files concurrently. Results identify each path, and a failure for one file does not stop all others.",
     "details": [
       "Supply paths for default ranges or files for individual ranges; both together may contain at most 64 entries. Omitted length uses fileReadLineLimit.",
-      "Combined maxChars defaults to 128000, maximum 160000. Inspect per-file truncation and continue only missing ranges. Batch PDF reads are capped at two pages each; media share a bounded input budget.",
+      "Combined maxChars defaults to 128000, maximum 160000. A returned requested range is complete even when more source exists. Continue only missing relevant ranges. Batch PDF reads are capped at two pages each; media share a bounded input budget.",
       "Use read_file for one file or a larger focused page. Call this native batch tool directly, not through run_parallel for routine file reading. Reuse the successful results; do not repeat the entire batch if one entry failed."
     ],
     "params": {
@@ -149,7 +149,7 @@ const DOCS:Record<string,ToolDoc>={
       "GROUPED EDITS: use edits[] for all known changes in one file, applied in order to its working content. Use edit_files for changes to multiple files. Do not issue one remote call for each known hunk.",
       "STRUCTURED FORMATS: Excel supports range and content (e.g. Sheet1!A1:B2 and a 2D cell array). DOCX supports XML find/replace through its document handler. Do not mix range and plain-text arguments.",
       "RECOVERY: on a mismatch or unexpected match count, inspect returned current source/candidate lines and NEXT_READ. Correct old_string using exact source; do not repeat identical arguments. Unique indentation-only recovery may be available; arbitrary fuzzy matching is not guaranteed.",
-      "Direct writes are not atomic; do not overlap edits to the same path. Verify the combined change once."
+      "Direct writes are not atomic; do not overlap edits to the same path. A successful edit confirms the write; do not reread merely to confirm it. Use one relevant check or combined diff as needed."
     ],
     "params": {
       "file_path": "Absolute path to the existing file.",
@@ -388,7 +388,7 @@ const DOCS:Record<string,ToolDoc>={
       "ignoreCase": "Case-insensitive matching, default true.",
       "maxResults": "Maximum matches to collect.",
       "includeHidden": "Include hidden paths, default false.",
-      "contextLines": "Surrounding content lines, default 5.",
+      "contextLines": "Surrounding content lines, default 2; set 0 to locate matches without surrounding source.",
       "includeSource": "Include ripgrep context by default; false suppresses default surrounding lines unless contextLines is explicit. No separate file reread.",
       "timeout_ms": "Search time budget in milliseconds.",
       "earlyTermination": "Stop early on an exact filename match when appropriate.",
@@ -836,7 +836,7 @@ const DOCS:Record<string,ToolDoc>={
     "purpose": "Execute independent native actions concurrently, with optional explicit dependencies.",
     "details": [
       "calls[] contains 1-50 command or native-tool actions. depends_on contains earlier zero-based indices. A dependent action starts only after all prerequisites succeed; failed prerequisites skip dependent work.",
-      "max_concurrency selects 1-6 actions (default 6, adjusted to capacity). timeout_ms defaults to 90000, max 100000. Unfinished work continues as live jobs. Results remain associated with input order. Omit output_chars to preserve native read/search output within a shared response budget. Commands default to a 4000-character preview. Native source results include continuation metadata; no hidden head/tail clipping for fitting reads.",
+      "max_concurrency selects 1-6 actions (default 6, adjusted to capacity). Independent commands can use up to two slots when CPU/RAM headroom permits; otherwise they run serially. timeout_ms defaults to 90000, max 100000. Unfinished work continues as live jobs. Results remain associated with input order. Omit output_chars to preserve native read/search output within a shared response budget. Commands default to a 4000-character preview. Native source results include continuation metadata; no hidden head/tail clipping for fitting reads.",
       "Prefer direct read_multiple_files for known reads, edit_block for one file, edit_files/workspace_batch for ordinary multi-file edits. Do not wrap those dedicated batch tools just for parallelism. Use run_parallel only when independent mixed operations or commands benefit. Never overlap writes to the same path. Inspect statuses before repeating any failed or unfinished work."
     ],
     "params": {
