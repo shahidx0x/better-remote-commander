@@ -59,28 +59,19 @@ test('skills management requires login and CSRF; approval stays with the owner',
   assert.equal(relay.store.listSkills(user.id).length,1);
 });
 
-test('AI tools: list/read work on full and read-only links; install request only on full and never installs',async()=>{
-  const full=await link('full'),read=await link('read');
-  const call=(u,name,args)=>rpc(u,'tools/call',{name,arguments:args}).then(r=>r.body.result);
-  const readNames=(await rpc(read,'tools/list',{})).body.result.tools.map(t=>t.name);
-  assert.ok(readNames.includes('list_skills')&&readNames.includes('read_skill')&&!readNames.includes('request_skill_install'));
-  assert.match((await call(read,'list_skills',{})).content[0].text,/vendor\/repo\/example/);
-  assert.match((await call(read,'read_skill',{id:'vendor/repo/example'})).content[0].text,/Do careful work/);
-  const blocked=await call(read,'request_skill_install',{id:'v/r/other',reason:'x'});
-  assert.equal(blocked.isError,true);assert.match(blocked.content[0].text,/READ_ONLY_CONNECTION/);
+test('enabling skills keeps skill operations outside the MCP catalog',async()=>{
+  const names=['list_skills','read_skill','request_skill_install'];
+  for(const url of [await link('full'),await link('read')]){
+    const listed=(await rpc(url,'tools/list',{})).body.result.tools.map(tool=>tool.name);
+    for(const name of names){
+      assert.ok(!listed.includes(name),name);
+      const response=await rpc(url,'tools/call',{name,arguments:{id:'vendor/repo/example'}});
+      assert.equal(response.body.result.isError,true,name);
+      assert.match(response.body.result.content[0].text,/UNKNOWN_TOOL/,name);
+    }
+  }
   assert.equal(relay.store.listSkillRequests(user.id).length,0);
-  const r=await call(full,'request_skill_install',{id:'vendor/repo/other',reason:'need it'});
-  assert.match(r.content[0].text,/Nothing has been installed/);
-  assert.equal(relay.store.getSkill(user.id,'vendor/repo/other'),undefined,'a request is not an approval');
-  assert.equal(relay.store.listSkillRequests(user.id).length,1);
-  const dup=await call(full,'request_skill_install',{id:'vendor/repo/other',reason:'again'});
-  assert.equal(relay.store.listSkillRequests(user.id).length,1,'duplicate requests do not flood the queue');
-  assert.equal((await call(full,'read_skill',{id:'vendor/repo/nope'})).isError,true);
-  assert.equal((await call(full,'read_skill',{id:'vendor/repo/example',file:'../../etc/passwd'})).isError,true);
-  const page=await (await fetch(base+'/admin/skills',{headers:{cookie:s.cookie}})).text();
-  assert.match(page,/vendor\/repo\/other/);
 });
-
 test('skill text and metadata are HTML-escaped; forms carry CSRF',async()=>{
   const evil='<script>alert(1)</script>';
   assert.equal((await importSkill({id:'evil/repo/xss',name:evil,description:'"><img src=x onerror=alert(2)>',source:evil,markdown:'</pre><script>alert(3)</script>'})).status,303);

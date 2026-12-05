@@ -3,6 +3,8 @@
 Self-hosted remote control of your own computers from **Claude** and **ChatGPT**.
 Files, terminal and processes on any machine you pair — through a relay **you** host, on **your** domain.
 
+[Latest release](https://github.com/shahidx0x/better-remote-commander/releases/latest)
+
 ```
 Claude / ChatGPT  ──HTTPS (OAuth 2.0)──▶  relay (your server or PC)  ──outbound WebSocket──▶  agent on your machine
 ```
@@ -17,31 +19,17 @@ Claude / ChatGPT  ──HTTPS (OAuth 2.0)──▶  relay (your server or PC)  �
 
 - **Remote MCP relay** with OAuth 2.0 (dynamic client registration, PKCE) and API keys, for Claude and ChatGPT.
 - **Device pairing**: the agent shows a code, you approve it in the browser. Device tokens are stored hashed.
-- **Multi-device**: every tool takes an optional `deviceId`. With one device online it is picked automatically.
+- **Multi-device**: device tools take an optional `deviceId`. With one device online it is picked automatically.
 - **Outbound-only agents**: no open ports on your machines. Automatic reconnect, heartbeat and re-pairing.
 - **Admin dashboard** (`/admin`): rename, pause, resume and delete devices, view the audit log and stats.
   `/auth/clients` manages OAuth clients and `/auth/apikeys` manages API keys.
 - **Audit log** of every tool call, and per-device pause switch.
-- **Encrypted file transfer** between devices (see below).
-- **One-shot commands** (`run_command`): run a command and get exit code, stdout and stderr in a single call,
-  with timeout and process-tree kill.
-- **Multi-edit**: `edit_block` applies several find/replace edits to a file in one call, all-or-nothing.
-- **Blocking search**: `start_search` with `wait: true` returns all results in one call (grep-style).
-- **Ranged multi-file reads**: `read_multiple_files` accepts per-file line ranges.
-- **Workers** (`run_parallel`, `spawn_job`, `wait_jobs`): the AI splits work into pieces that run in parallel
-  on the device as background jobs, then collects the results. No extra model or API key needed.
-- **Safe delete** (`delete_file`) and **git helpers** (`git_status`, `git_diff`, `git_log`).
-- **Fast agent**: heavy document libraries (Excel, PDF, DOCX) load on demand, system info is cached,
-  telemetry work is skipped when disabled and usage stats are saved in batches. Startup is ~3x faster with
-  ~70% less memory, and per-call overhead dropped from ~160 ms to a few ms.
-- **Fast commands and reads**: simple commands skip the slow shell start-up. On Windows, a plain
-  `program args` command for a real `.exe`/`.cmd` runs through `cmd.exe` instead of PowerShell (~200 ms -> ~50 ms).
-  On macOS and Linux, the bash/zsh login environment is captured once and reused instead of reloading your
-  profile for every command. Anything that needs the shell itself (pipes, variables, aliases, cmdlets, profile
-  functions) still runs in your shell as before; `BRC_FAST_EXEC=0` turns this off. `read_file` finds lines by
-  scanning bytes, so reads deep into large files are fast and exact, and blocking search returns as soon as
-  ripgrep finishes. `edit_block`'s fuzzy fallback runs inline for small files and in a reused worker for large
-  ones, and `list_directory` reads subdirectories concurrently.
+- **Commands** (`run_command`): run a one-shot shell command, launch an executable with literal arguments,
+  or keep a PowerShell session across calls on Windows.
+- **Project tools** locate code, read file ranges, apply hash-checked edits and inspect Git.
+- **Background jobs** run longer commands and collect their results.
+- **Compact file reads**: request line ranges or use `maxChars` to limit output for your MCP client.
+  Resume large reads with the returned `nextRange`.
 - **OS service install** (`--install-service`) so the agent starts at login.
 - **Security**: login rate limiting, signed session cookies, security headers, blocked-command list and
   `allowedDirectories` on the agent. See `SECURITY.md`.
@@ -52,94 +40,74 @@ Claude / ChatGPT  ──HTTPS (OAuth 2.0)──▶  relay (your server or PC)  �
 
 ## Tools available to the AI
 
-The relay adds `list_devices`, `search_mcp_registry` and `request_plugin_install`. The agent provides 42 tools,
-derived from Desktop Commander plus BRC additions, and any number of plugin tools (see Plugins below).
+Full-access connections expose the following ten tools when a compatible device is online. Use `list_devices` to find a device ID, then pass `deviceId` when selecting among multiple online devices.
 
-| Category | Tools |
+Upgrade the relay and all paired agents together when moving from v2.0.17 or earlier. Custom workflows that call older tool names need to use the actions in this table. See the [v2.0.18 upgrade notes](docs/releases/v2.0.18.md).
+
+| Tool | What it does |
 | --- | --- |
-| Devices | `list_devices` |
-| Plugins | `list_plugin_tools`, `call_plugin_tool` (agent); `search_mcp_registry`, `request_plugin_install` (relay) |
-| Code structure | `ast_search`, `ast_rewrite` (ast-grep) |
-| Config | `get_config`, `set_config_value` |
-| Files | `read_file`, `read_multiple_files`, `write_file`, `create_directory`, `list_directory`, `move_file`, `delete_file`, `get_file_info` |
-| Editing | `edit_block` (single or multi-edit), `write_pdf` |
-| Search | `start_search` (streaming or `wait=true` blocking), `get_more_search_results`, `stop_search`, `list_searches` |
-| Commands | `run_command` (one-shot: exit code + stdout/stderr) |
-| Processes | `start_process`, `read_process_output`, `interact_with_process`, `force_terminate`, `list_sessions`, `list_processes`, `kill_process` |
-| Git | `git_status`, `git_diff`, `git_log` |
-| Workers | `run_parallel`, `spawn_job`, `wait_jobs`, `get_job`, `list_jobs`, `cancel_job` |
-| File transfer | `prepare_file_transfer`, `send_file_transfer`, `receive_file_transfer` |
-| Diagnostics | `get_usage_stats`, `get_recent_tool_calls` |
+| `list_devices` | Lists paired devices and reports which are online. |
+| `project_context` | Summarizes the project, package scripts and repository instructions from the given root. |
+| `search` | Finds text, files or symbol declarations with `action: "text"`, `"files"` or `"symbols"`. Pass the search string as `query`. |
+| `read_files` | Reads bounded line ranges across files. Set `path` to the project root and use `files: [{path, offset, length}]` with zero-based offsets. Copy a clipped result’s `nextRange` into the next call’s `files` array to resume. A continuation detects changes using the file’s SHA-256 hash. |
+| `edit_files` | Previews hash-checked changes supplied in `changes`. Use the `expected_sha256` from a prior read, or use `null` with full content to create a file. An exact edit can use `line_range: {offset, length}` to disambiguate repeated text. Set `dryRun: false` to apply the changes. |
+| `git` | Inspects a repository with `action: "status"`, `"diff"` or `"log"`. |
+| `run_command` | Runs shell commands or executables and manages persistent PowerShell sessions on Windows. |
+| `jobs` | Runs and tracks background work with `action: "start"`, `"wait"`, `"get"`, `"list"` or `"cancel"`. |
+| `checks` | Discovers, previews or runs project checks with `action: "discover"`, `"preview"` or `"run"`. |
+| `worktrees` | Lists or creates Git worktrees with `action: "list"` or `"create"`. |
 
-Note: `write_pdf` downloads Chrome on first use.
+Read-only private links can inspect devices, project context, files, search results, Git history and worktrees. They can also discover and preview checks.
 
-### Fewer round trips
+Agent `--debug` mode displays a live `call_metadata` record for each remote call. It includes the device, client identifier, argument names, timeout, queue and execution times, and result status. Client version and model hint appear when supplied. Argument values, output and credentials stay out of this record.
 
-These cut the number of calls the AI needs for common work (each call crosses the relay):
+All path arguments respect `allowedDirectories`, and commands respect `blockedCommands`. For longer commands, start a background job and pass its ID to `jobs` with `action: "wait"` or `"get"`.
 
-- **`run_command`**: run a non-interactive command and get exit code, stdout and stderr in one call.
-  stdin is closed so prompts fail fast; on timeout (default 60s, max 110s) the process tree is killed;
-  output is capped, keeping the beginning and end. Use `start_process` only for REPLs and servers.
-- **`edit_block` multi-edit**: pass `edits: [{old_string, new_string, expected_replacements?}, ...]`.
-  Edits apply in order; for text files it is all-or-nothing (nothing is written if any edit fails).
-- **`start_search` with `wait: true`**: blocks until done and returns grep-style results
-  (stops at `maxResults`, default 200, or `timeout_ms`, default 30s).
-- **`read_multiple_files` ranges**: `files: [{path, offset, length}]` alongside `paths`.
-- **`delete_file`**: deletes a file or directory (`recursive: true` for non-empty). Refuses filesystem
-  roots, the home directory and allowed roots.
-- **`git_status` / `git_diff` / `git_log`**: compact git output with size caps.
+### Running commands
 
-All path arguments respect `allowedDirectories`, and commands respect `blockedCommands`.
+Pass `command` for shell syntax or `program` and `argv` to launch an executable directly. In the direct
+form, each array item is passed as a literal argument, including spaces, quotes and shell metacharacters.
+Direct execution is available on Windows, Linux and macOS. On Windows, use an `.exe` for direct execution and
+the shell form for PowerShell built-ins or `.cmd` shims.
+Use an absolute `cwd` on the selected device. Both forms return the exit code, stdout and stderr and accept
+an optional `timeout_ms`.
 
-### Workers: parallel and background jobs
-
-The AI in your chat (Claude, ChatGPT, ...) stays the only one that thinks. It splits a task into pieces and
-hands them to workers on the device, which run in parallel and report back. This works through the plain MCP
-connector: no API key, no second model.
-
-```
-AI plans the task
-  -> run_parallel / spawn_job x N    (workers run at the same time, on one or many devices)
-  -> wait_jobs                       (collects each worker's result; call again until all are done)
-  -> AI reads the results, decides the next step
+```json
+{"cwd":"C:\\projects\\app","program":"git","argv":["status","--short"]}
 ```
 
-- **`run_parallel`**: several tool calls and/or commands at once, all results in one call, in input order.
-  Items: `{tool, args}` (any BRC tool) or `{command, cwd?, timeout_ms?}`. Calls still running after
-  `timeout_ms` (default 90s, max 100s) keep going as background jobs (`wait_jobs({group})`).
-- **`spawn_job`**: start a background job and get its id immediately. A job is one `command` or a list of
-  `steps` run in order (e.g. `edit_block` -> build -> test); a failed step stops the job unless
-  `continue_on_error`. Jobs are not limited by the 2-minute call timeout (default 30 min, max 6 h).
-  Up to 4 jobs run at once (`BRC_MAX_JOBS`), the rest are queued. Use `group` to handle related jobs together.
-- **`wait_jobs`**: wait up to 100s for jobs (`ids`, `group`, or everything pending). `mode: "any"` returns as
-  soon as one more finishes. Each finished job's output is shown once.
-- **`get_job`** (full output), **`list_jobs`**, **`cancel_job`** (kills the process tree).
+On Windows, start a PowerShell session to reuse its working directory, variables and functions across multiple
+calls. Pass the returned `sessionId` to every subsequent call on the same device, then close the session when
+finished. Give each parallel worker its own session. Sessions expire after five minutes of inactivity. Session
+commands accept an optional `timeout_ms`.
 
-Job steps go through the normal tool dispatcher, so `allowedDirectories` and `blockedCommands` apply. Finished
-jobs are saved to `$BRC_HOME/jobs/` and are still listed after an agent restart.
+```json
+{"action":"start_session","cwd":"C:\\projects\\app"}
+```
 
-### Encrypted file transfer
+```json
+{"action":"session_command","sessionId":"<returned sessionId>","command":"$project = (Get-Location).Path"}
+```
 
-Move a file from one paired device to another without routing it through the relay. The encrypted blob is hosted temporarily on tmpfiles.org:
+```json
+{"action":"session_command","sessionId":"<returned sessionId>","command":"Write-Output $project"}
+```
 
-1. `prepare_file_transfer` on the destination. Returns a `receiveId` and `recipientPublicKey`.
-2. `send_file_transfer` on the source with that public key. The file is encrypted and uploaded;
-   it returns a `transferToken` holding the download URL and a wrapped key (never the raw AES key).
-3. `receive_file_transfer` on the destination with the `receiveId` and `transferToken`.
-   It downloads, authenticates, decrypts and saves the file.
+```json
+{"action":"close_session","sessionId":"<returned sessionId>"}
+```
 
-### Plugins: extra MCP servers on your devices
+### Agent plugins
 
-The agent can run other MCP servers on the device and pass their tools to your AI through two tools,
-`list_plugin_tools` and `call_plugin_tool`, so the tool list stays small. Plugins start the first time they are used.
+Manage device plugins through the relay dashboard or the agent CLI.
 
 **Installed automatically on first start** (in the background, once; later starts only check files on disk):
 
-| Plugin | What the AI gets | Default |
+| Plugin | Purpose | Default |
 | --- | --- | --- |
 | `playwright` ([Playwright MCP](https://github.com/microsoft/playwright-mcp)) | Control a real browser (uses your Chrome/Edge if installed) | on |
 | `computer-use` ([computer-use-mcp](https://github.com/domdomegg/computer-use-mcp)) | Screenshots, mouse and keyboard | on for Windows and Linux (skipped without a display), **off on macOS** |
-| `ast-grep` | Powers `ast_search` / `ast_rewrite` | on |
+| `ast-grep` | Structural code search | on |
 | `rtk` ([rtk](https://github.com/rtk-ai/rtk), open-source `rtk-oss` build) | Shorter command output in `run_command` (`raw=true` for full output) | on |
 | `serena` ([Serena](https://github.com/oraios/serena), GPL-3.0) | Go to definition, find references, symbol edits | on, needs Python |
 | `markitdown` ([MarkItDown MCP](https://github.com/microsoft/markitdown)) | PDF, Word, Excel, PowerPoint to Markdown | on, needs Python |
@@ -153,8 +121,7 @@ shows the package-manager command). On macOS, `computer-use` also needs Screen R
 **Marketplace**: `/admin/marketplace` searches the official [MCP Registry](https://registry.modelcontextprotocol.io)
 and installs npm, PyPI or hosted (https) servers on the devices you pick; Docker-only servers are not supported.
 A Custom form adds any npm package, PyPI package, command or URL. API keys you enter go straight to the device
-(stored in `~/.brc/plugins.json`, mode 0600) and are never stored on the relay. The AI can search the registry and
-*request* an install with `request_plugin_install`, but nothing is installed until you approve it in `/admin`.
+(stored in `~/.brc/plugins.json`, mode 0600) and are never stored on the relay.
 Plugins run with your user account's permissions; BRC's `allowedDirectories` do not apply inside a plugin.
 
 **Agent flags**: `--list-plugins`, `--add-plugin <id>` (or `--add-plugin <id> --npm pkg@1.2.3 | --pypi pkg==1.2.3 |

@@ -17,7 +17,7 @@ fs.mkdirSync(home, { recursive: true });
 process.env.BRC_HOME = home;
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 const dist = (p) => pathToFileURL(path.join(repo, 'packages/agent/dist', p)).href;
-const { callTool, listTools } = await import(dist('index.js'));
+const { callTool, listTools } = await import('./fixtures/internal-tools.mjs');
 const rtk = await import(dist('tools/rtk.js'));
 const ag = await import(dist('tools/ast-grep.js'));
 const { findOnPath } = await import(dist('tools/fast-exec.js'));

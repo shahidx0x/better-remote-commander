@@ -22,7 +22,7 @@ test('Android Bionic and Termux are recognized, normal desktop Linux is not',()=
     assert.equal(availableOnTermux(name),false,name);
 });
 
-test('Termux tool catalogue hides incompatible tools, refuses calls and the service',()=>{
+test('Termux retains the portable coding tools and refuses unavailable tools and service management',()=>{
   const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../../..');
   const home=mkdtempSync(path.join(os.tmpdir(),'brc-termux-sim-'));
   try{
@@ -30,10 +30,10 @@ test('Termux tool catalogue hides incompatible tools, refuses calls and the serv
       "import {listTools,callTool,hasTool} from './packages/agent/dist/dispatcher.js';",
       "import {installService,uninstallService} from './packages/agent/dist/service.js';",
       "const names=listTools().map(t=>t.name);",
-      "if(!names.includes('read_file')||!names.includes('workspace_batch'))throw Error('core tools missing');",
+      "if(!names.includes('read_files')||!names.includes('edit_files'))throw Error('core tools missing');",
       "for(const name of ['read_images','write_pdf','docker_inventory','ast_search','sandbox_run'])if(names.includes(name)||hasTool(name))throw Error('unsafe tool advertised: '+name);",
       "const result=await callTool('read_images',{});",
-      "if(result.structuredContent?.error?.code!=='UNSUPPORTED_ON_TERMUX')throw Error('wrong error for unavailable tool');",
+      "if(result.structuredContent?.error?.code!=='UNKNOWN_TOOL')throw Error('wrong error for unavailable tool');",
       "for(const f of [()=>installService([]),uninstallService]){let m='';try{f()}catch(e){m=e.message}if(!/Termux/.test(m))throw Error('service not refused: '+m)}",
       "console.log('TERMUX_CAPABILITIES_PASS');",
       "process.exit(0);"
@@ -42,7 +42,7 @@ test('Termux tool catalogue hides incompatible tools, refuses calls and the serv
     const out=run({TERMUX_VERSION:'0.119'});
     assert.equal(out.status,0,'status='+out.status+' stdout='+out.stdout+' stderr='+out.stderr);
     assert.match(out.stdout,/TERMUX_CAPABILITIES_PASS/);
-    // Without Termux markers the same program must fail on the first catalogue assertion.
+    // Without Termux markers the same program must fail on the service assertion.
     const desktop=run({TERMUX_VERSION:'',PREFIX:''});
     assert.notEqual(desktop.status,0);
   }finally{rmSync(home,{force:true,recursive:true})}

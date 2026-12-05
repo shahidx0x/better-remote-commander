@@ -7,7 +7,7 @@ process.env.BRC_HOME = (await import('node:fs')).mkdtempSync((await import('node
 delete process.env.DOCKER_HOST; delete process.env.DOCKER_CONTEXT;
 const S = await import('../dist/tools/sandbox-tools.js');
 const scratch = await import('../dist/runtime/scratch-budget.js');
-const {callTool, listTools} = await import('../dist/dispatcher.js');
+const {callTool, listTools} = await import('./fixtures/internal-tools.mjs');
 const ID = 'sha256:' + 'a'.repeat(64);
 const mk = async () => fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'brc-sb-')));
 const ok = (o = {}) => ({isError: false, structuredContent: {stdout: '', stderr: '', exitCode: 0, ...o}, content: []});

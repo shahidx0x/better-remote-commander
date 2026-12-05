@@ -9,7 +9,8 @@ import {WebSocketServer} from 'ws';
 const home=mkdtempSync(path.join(os.tmpdir(),'brc-ops-home-'));
 process.env.BRC_HOME=home;
 delete process.env.BRC_ERROR_LOG;
-const {callTool,listTools}=await import('../dist/dispatcher.js');
+const {callTool,listTools}=await import('./fixtures/internal-tools.mjs');
+const {callTool:callPublicTool}=await import('../dist/dispatcher.js');
 const {runBatch,BatchSchema}=await import('../dist/runtime/fast-batch.js');
 const {WsClient}=await import('../dist/transport/ws-client.js');
 const {OperationScheduler}=await import('../dist/runtime/operations.js');
@@ -93,12 +94,12 @@ test('batch output is bounded: long entries truncated, later calls skipped',asyn
   assert.ok(!JSON.stringify(img).includes('AAAA'));
 });
 
-test('nested calls are re-validated by the dispatcher; jobs cannot run batch_tools',async()=>{
+test('internal batch validates arguments and jobs reject removed tool names',async()=>{
   const r=await callTool('batch_tools',{calls:[{tool:'write_file',arguments:{path:'x.txt',content:'1',expected_sha256:'nothex'}}]});
   assert.equal(r.structuredContent.results[0].isError,true);
   assert.match(JSON.stringify(r.structuredContent.results[0]),/INVALID_ARGUMENT/);
   const j=await callTool('run_parallel',{calls:[{tool:'batch_tools',args:{calls:[{tool:'list_directory',arguments:{path:home}}]}}]});
-  assert.match(JSON.stringify(j),/NESTED_BATCH/);
+  assert.match(JSON.stringify(j),/UNKNOWN_TOOL/);
 });
 
 /* ---------------- scheduler / ws-client ---------------- */
@@ -126,13 +127,13 @@ async function fakeRelay(){
     });
   }));
   return {wss,port:wss.address().port,connected,results,
-    call:(id,tool,args={},timeoutMs)=>sock.send(JSON.stringify({type:'call',id,tool,args,timeoutMs})),
+    call:(id,tool,args={},timeoutMs,client)=>sock.send(JSON.stringify({type:'call',id,tool,args,timeoutMs,client})),
     cancel:id=>sock.send(JSON.stringify({type:'cancel',id})),
     result:id=>results.has(id)?Promise.resolve(results.get(id)):new Promise(r=>waiters.set(id,r)),
     close:()=>{sock?.terminate();wss.close();}};
 }
 
-test('remote calls: bounded queue, BUSY, agent_status shows queued+running, cancel_operation cancels both',async()=>{
+test('remote calls: bounded queue, BUSY and wire cancellation of queued and running operations',async()=>{
   const relay=await fakeRelay();
   const started=[],releases=new Map();
   const callToolImpl=async(name,args)=>{
@@ -151,33 +152,20 @@ test('remote calls: bounded queue, BUSY, agent_status shows queued+running, canc
     const d=await relay.result('D');
     assert.equal(d.isError,true);assert.equal(d.structuredContent.error.code,'BUSY');assert.equal(d.structuredContent.error.retryable,true);
     assert.deepEqual(started,['A']);
-    // agent_status bypasses the full queue
-    relay.call('S1','agent_status');
-    const s=(await relay.result('S1')).structuredContent;
+    const s=(await callTool('agent_status',{})).structuredContent;
     const byId=Object.fromEntries(s.operations.map(o=>[o.id,o]));
     assert.equal(byId.A.state,'running');assert.equal(byId.B.state,'queued');assert.equal(byId.C.state,'queued');
     assert.equal(s.queue.active,1);assert.equal(s.queue.queued,2);assert.equal(s.queue.concurrency,1);
     assert.ok(!JSON.stringify(s).includes('"n":'),'no tool arguments in status');
-    // cancel a QUEUED call through the tool: it never starts
-    relay.call('X1','cancel_operation',{callId:'B'});
-    assert.equal((await relay.result('X1')).structuredContent.cancelRequested,true);
-    const b=await relay.result('B');
-    assert.equal(b.structuredContent.error.code,'CANCELLED');
-    // cancel the RUNNING call: answered immediately even though the task ignores the signal
-    relay.call('X2','cancel_operation',{callId:'A'});
-    assert.equal((await relay.result('X2')).structuredContent.cancelRequested,true);
+    relay.cancel('B');
+    assert.equal((await relay.result('B')).structuredContent.error.code,'CANCELLED');
+    relay.cancel('A');
     const a=await relay.result('A');
     assert.equal(a.structuredContent.error.code,'CANCELLED');
     assert.deepEqual(started,['A'],'B never started; C still waits because the slot is held until A settles');
     releases.get('A')();
     await sleep(100);
     assert.deepEqual(started,['A','C']);
-    // unknown id and self-cancel
-    relay.call('X3','cancel_operation',{callId:'nope'});
-    assert.equal((await relay.result('X3')).structuredContent.cancelRequested,false);
-    relay.call('X4','cancel_operation',{callId:'X4'});
-    assert.equal((await relay.result('X4')).isError,true);
-    // relay 'cancel' message still works (existing protocol)
     relay.cancel('C');
     assert.equal((await relay.result('C')).structuredContent.error.code,'CANCELLED');
     releases.get('C')();
@@ -232,7 +220,7 @@ test('failure log (opt-in) is bounded and free of arguments, paths and content',
   process.env.BRC_ERROR_LOG='1';
   try{
     const secret='TOPSECRET-'+Date.now();
-    await callTool('read_file',{path:path.join(home,secret,'x.txt')});
+    await callPublicTool('read_files',{path:secret});
     const nameSecret='NAMESECRET'+Date.now();
     await callTool('definitely_not_a_tool_'+nameSecret,{content:secret});
     for(let i=0;i<250;i++)failureLog.recordToolFailure({tool:'read_file',code:'TOOL_FAILED',durationMs:i,callId:'id-'+i+'/'+secret+'\\..\\x'});
@@ -277,4 +265,47 @@ test('resource maintenance timer is unref\'d, idempotent and stoppable',async()=
   limits.stopResourceMaintenance();
   assert.equal(limits.resourceMaintenanceRunning(),false);
   limits.reclaimCaches(Date.now(),true);
+});
+
+test('remote debug log includes structured call metadata and argument names only', async () => {
+  const relay = await fakeRelay();
+  const previousDebug = process.env.BRC_DEBUG;
+  process.env.BRC_DEBUG = '1';
+  const logs = [];
+  const client = new WsClient({
+    relayUrl: 'http://127.0.0.1:' + relay.port, token: 'secret-device-token',
+    deviceId: 'test-device', name: 'Test device', agentVersion: '1', coreVersion: '1', tools: [],
+    callTool: async () => ({
+      content: [{ type: 'text', text: 'private-command-result' }],
+      structuredContent: { exitCode: 0 },
+      _meta: { durationMs: 8 },
+    }),
+    log: (level, message) => { if (level === 'debug') logs.push(message); },
+  });
+  client.start();
+  try {
+    await relay.connected;
+    relay.call('debug-id', 'run_command', { command: 'private-command-value', cwd: 'private-cwd' }, 17000,
+      { name: 'test-client', version: '1.0', model: 'gpt-6.2' });
+    await relay.result('debug-id');
+    const lines = logs.filter(line => line.startsWith('call_metadata '));
+    assert.equal(lines.length, 1);
+    const data = JSON.parse(lines[0].slice('call_metadata '.length));
+    assert.deepEqual(data.argumentNames, ['command', 'cwd']);
+    assert.deepEqual(data.client, { identifier: 'test-client', version: '1.0', modelHint: 'gpt-6.2' });
+    assert.equal(data.callId, 'debug-id');
+    assert.equal(data.tool, 'run_command');
+    assert.deepEqual(data.device, { id: 'test-device', name: 'Test device' });
+    assert.equal(data.relayTimeoutMs, 17000);
+    assert.equal(data.durationMs, 8);
+    assert.ok(data.queueMs >= 0);
+    assert.equal(data.exitCode, 0);
+    assert.equal(data.toolError, false);
+    assert.doesNotMatch(lines[0], /private-|secret-device-token/);
+  } finally {
+    client.stop();
+    relay.close();
+    if (previousDebug === undefined) delete process.env.BRC_DEBUG;
+    else process.env.BRC_DEBUG = previousDebug;
+  }
 });

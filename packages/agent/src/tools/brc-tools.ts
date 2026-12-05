@@ -299,6 +299,7 @@ export async function runCommandCore(
         autoSelectedShell:shellDecision.changed,shellSelectionReason:shellDecision.reason??null,
         cwd:actualCwd,cwdProvided:!!cwd,raw:parsed.data.raw,
         outputTruncated:r.truncated,maxOutputCharsApplied:maxOutputChars,
+        executionMode:fast?.kind ?? 'shell',
         ...(failed?{
           commandFailed:true,
           // 'error' is only set when this call is reported as an MCP error (job steps); a plain failed command keeps the historical non-error result.
@@ -412,12 +413,12 @@ async function runGit(repoPath: string, gitArgs: string[]): Promise<{ ok: boolea
     return { ok: false, out: '', err: 'Command not allowed: git', cwd: dir };
   }
   return await new Promise((resolve) => {
-    execFile('git', ['-c', 'core.quotepath=off', '-c', 'color.ui=never', ...gitArgs], {
+    execFile('git', ['--no-pager', '-c', 'core.quotepath=off', '-c', 'color.ui=never', '-c', 'core.fsmonitor=false', ...gitArgs], {
       cwd: dir,
       timeout: GIT_TIMEOUT_MS,
       maxBuffer: 64 * 1024 * 1024,
       windowsHide: true,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_PAGER: 'cat', PAGER: 'cat', LC_ALL: 'C' },
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_PAGER: 'cat', PAGER: 'cat', GIT_OPTIONAL_LOCKS: '0', LC_ALL: 'C' },
     }, (error, stdout, stderr) => {
       resolve({ ok: !error, out: String(stdout ?? ''), err: String(stderr ?? '') || (error ? error.message : ''), cwd: dir });
     });
@@ -473,7 +474,7 @@ export async function handleGitDiff(args: unknown): Promise<ServerResult> {
   const parsed = GitDiffArgsSchema.safeParse(args);
   if (!parsed.success) return text(`Invalid arguments for git_diff: ${parsed.error.message}`, true);
   const a = parsed.data;
-  const gitArgs = ['diff', '--no-ext-diff', `-U${a.contextLines}`];
+  const gitArgs = ['diff', '--no-ext-diff', '--no-textconv', `-U${a.contextLines}`];
   if (a.staged) gitArgs.push('--cached');
   if (a.stat) gitArgs.push('--stat');
   if (a.ref) gitArgs.push(a.ref);

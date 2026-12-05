@@ -1,4 +1,4 @@
-// Plugin admin + marketplace + AI install requests, end to end (no internet: the relay must run with
+// Plugin admin and marketplace, end to end (no internet: the relay must run with
 // BRC_MCP_REGISTRY_FIXTURE=scripts/fixtures/mcp-registry.json, as e2e-all.mjs does).
 // node scripts/e2e-plugins.mjs http://localhost:3000 admin pass [path/to/relay.sqlite]
 import { readFileSync, existsSync } from 'node:fs';
@@ -15,7 +15,6 @@ const post = (p, body, cookie, extraHeaders = {}) => fetch(`${base}${p}`, { meth
 const page = async (p, cookie) => (await fetch(`${base}${p}`, { headers: { cookie } })).text();
 async function waitFor(fn, ms = 20_000) { const t0 = Date.now(); while (Date.now() - t0 < ms) { const v = await fn(); if (v) return v; await sleep(300); } return null; }
 const pluginBlock = (html, id) => { const i = html.indexOf(`data-plugin="${id}"`); return i < 0 ? '' : html.slice(i, html.indexOf('class="plugin"', i + 10) >>> 0 || undefined); };
-const requestStatus = (html, id) => html.match(new RegExp(`data-request="${id}" data-status="([a-z]+)"`))?.[1];
 
 // --- login, csrf, device
 let r = await post('/auth/login', { username: user, password: pass, returnTo: '/admin' });
@@ -62,73 +61,35 @@ async function rpc(method, params) {
   const m = t.match(/^data: (.+)$/m);
   return m ? JSON.parse(m[1]) : JSON.parse(t);
 }
-const call = async (name, args) => { const b = await rpc('tools/call', { name, arguments: args }); const res = b.result ?? {}; return { isError: !!res.isError, text: (res.content ?? []).map((c) => c.text ?? '').join('\n') }; };
-const tools = (await rpc('tools/list', {})).result?.tools?.map((t) => t.name) ?? [];
-step('MCP lists marketplace tools', tools.includes('search_mcp_registry') && tools.includes('request_plugin_install') && tools.includes('list_plugin_tools'), tools.filter((t) => /plugin|registry/.test(t)).join(','));
-let c = await call('list_plugin_tools', { deviceId, plugin: 'echo-e2e' });
-step('list_plugin_tools shows plugin tools', !c.isError && /### echo/.test(c.text), c.text.slice(0, 80));
-c = await call('call_plugin_tool', { deviceId, plugin: 'echo-e2e', tool: 'echo', args: { text: 'hi' } });
-step('call_plugin_tool works', !c.isError && c.text === 'echo: hi', c.text);
 
-// --- disable -> calls fail
+const tools = (await rpc('tools/list', {})).result?.tools?.map((t) => t.name) ?? [];
+const removedTools = ['list_plugin_tools', 'call_plugin_tool', 'search_mcp_registry', 'request_plugin_install'];
+step('installed plugins add no MCP tools', tools.length === 10 && removedTools.every((name) => !tools.includes(name)));
+for (const name of removedTools) {
+  const result = await rpc('tools/call', { name, arguments: { deviceId } });
+  step(`MCP rejects ${name}`, result.result?.isError === true, result.result?.content?.[0]?.text);
+}
+
+// --- disable and re-enable in the dashboard
 r = await post('/admin/plugins/action', { csrf, device_id: deviceId, plugin_id: 'echo-e2e', action: 'disable' }, cookie);
-step('disable via admin', r.status === 302 && /pok=1/.test(r.headers.get('location') ?? ''), decodeURIComponent(r.headers.get('location') ?? ''));
-c = await call('call_plugin_tool', { deviceId, plugin: 'echo-e2e', tool: 'echo', args: { text: 'hi' } });
-step('disabled plugin refuses calls', c.isError && /disabled/.test(c.text), c.text);
+const disabled = await waitFor(async () => /value="enable"/.test(pluginBlock(await page('/admin', cookie), 'echo-e2e')));
+step('disable via admin', r.status === 302 && !!disabled);
 r = await post('/admin/plugins/action', { csrf, device_id: deviceId, plugin_id: 'echo-e2e', action: 'enable' }, cookie);
-c = await call('call_plugin_tool', { deviceId, plugin: 'echo-e2e', tool: 'add', args: { a: 2, b: 3 } });
-step('re-enabled plugin works', !c.isError && c.text === '5', c.text);
+const enabled = await waitFor(async () => /value="disable"/.test(pluginBlock(await page('/admin', cookie), 'echo-e2e')));
+step('re-enable via admin', r.status === 302 && !!enabled);
 
 // --- set env (values only to the agent)
 r = await post('/admin/plugins/env', { csrf, device_id: deviceId, plugin_id: 'echo-e2e', set_ECHO_SECRET: '', xenv_name_1: 'ECHO_OTHER', xenv_value_1: SECRET + '-2' }, cookie);
 html = await waitFor(async () => { const h = await page('/admin', cookie); return /set_ECHO_OTHER/.test(pluginBlock(h, 'echo-e2e')) ? h : null; });
 step('set env vars', r.status === 302 && !!html && /set_ECHO_SECRET/.test(html) && !html.includes(SECRET));
 
-// --- AI: search + request (pending) + reject
-c = await call('search_mcp_registry', { query: 'echo', limit: 10 });
-step('search_mcp_registry (fixture)', !c.isError && /io\.example\/echo-npm/.test(c.text) && /"installable": false/.test(c.text));
-c = await call('request_plugin_install', { registryName: 'io.example/echo-docker', reason: 'test' });
-step('request for Docker-only server refused', c.isError && /Docker/.test(c.text), c.text);
-c = await call('request_plugin_install', { registryName: 'io.example/echo-npm', deviceId, reason: 'need echo <b>now</b>' });
-const reqA = c.text.match(/Request (pr_[A-Za-z0-9_-]+)/)?.[1];
-step('request_plugin_install -> pending, nothing installed', !c.isError && !!reqA && /waiting for owner approval/.test(c.text), c.text.slice(0, 90));
-html = await page('/admin', cookie);
-step('pending request shown in /admin (escaped), plugin not installed', requestStatus(html, reqA) === 'pending' && html.includes('need echo &lt;b&gt;now&lt;/b&gt;') && !pluginBlock(html, 'echo-mcp') && !/data-plugin="echo-npm"/.test(html));
-c = await call('request_plugin_install', { registryName: 'io.example/echo-npm', deviceId, reason: 'again' });
-step('duplicate request is deduplicated', c.text.includes(reqA ?? '??'));
-r = await post('/admin/plugins/request/reject', { csrf, id: reqA }, cookie);
-html = await page('/admin', cookie);
-step('reject request', r.status === 302 && requestStatus(html, reqA) === 'rejected');
-html = await page(`/admin/plugins/request?id=${reqA}`, cookie);
-step('rejected request cannot be approved', /already decided|Already decided/i.test(html));
-
-// --- AI: custom request -> owner approves -> installs
-c = await call('request_plugin_install', { custom: { type: 'command', spec: cmdLine }, pluginId: 'echo-approved', deviceId, reason: 'custom echo' });
-const reqB = c.text.match(/Request (pr_[A-Za-z0-9_-]+)/)?.[1];
-html = await page(`/admin/plugins/request?id=${reqB}`, cookie);
-step('review page prefilled for approval', !!reqB && new RegExp(`name="request_id" value="${reqB}"`).test(html) && /value="echo-approved"/.test(html));
-c = await call('call_plugin_tool', { deviceId, plugin: 'echo-approved', tool: 'echo', args: { text: 'x' } });
-step('not callable before approval', c.isError && /Unknown plugin|not|unknown/i.test(c.text), c.text);
-r = await post('/admin/plugins/install', { csrf, request_id: reqB, source: 'custom', custom_type: 'command', custom_spec: cmdLine, plugin_id: 'echo-approved', device_id: deviceId }, cookie);
-const approveHtml = await r.text();
-step('approve + install', r.status === 200 && /installed/.test(approveHtml), approveHtml.match(/<li>.*?<\/li>/)?.[0]);
-html = await waitFor(async () => { const h = await page('/admin', cookie); return requestStatus(h, reqB) === 'installed' ? h : null; });
-step('request marked installed', !!html);
-c = await call('call_plugin_tool', { deviceId, plugin: 'echo-approved', tool: 'echo', args: { text: 'ok' } });
-step('approved plugin callable', !c.isError && c.text === 'echo: ok', c.text);
-r = await post('/admin/plugins/install', { csrf, request_id: reqB, source: 'custom', custom_type: 'command', custom_spec: cmdLine, plugin_id: 'echo-approved', device_id: deviceId }, cookie);
-step('request cannot be approved twice', r.status === 409, `status ${r.status}`);
-
 // --- audit
 html = await page('/admin', cookie);
-step('audit has request/approve/install rows', /plugin\.request\(echo-approved\)/.test(html) && /plugin\.approve\(echo-approved\)/.test(html) && /plugin\.install\(echo-e2e\)/.test(html));
-
+step('audit has plugin install entry', /plugin\.install\(echo-e2e\)/.test(html));
 // --- remove
-for (const id of ['echo-e2e', 'echo-approved']) await post('/admin/plugins/action', { csrf, device_id: deviceId, plugin_id: id, action: 'remove' }, cookie);
-html = await waitFor(async () => { const h = await page('/admin', cookie); return !/data-plugin="echo-e2e"/.test(h) && !/data-plugin="echo-approved"/.test(h) ? h : null; });
-step('remove plugins', !!html);
-c = await call('call_plugin_tool', { deviceId, plugin: 'echo-e2e', tool: 'echo', args: { text: 'x' } });
-step('removed plugin refuses calls', c.isError, c.text);
+await post('/admin/plugins/action', { csrf, device_id: deviceId, plugin_id: 'echo-e2e', action: 'remove' }, cookie);
+html = await waitFor(async () => { const h = await page('/admin', cookie); return !/data-plugin="echo-e2e"/.test(h) ? h : null; });
+step('remove plugin', !!html);
 
 // --- relay never stored secrets
 if (dbFile) {

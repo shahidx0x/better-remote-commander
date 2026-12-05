@@ -39,7 +39,7 @@ export function connectionStatus(hub: DeviceHub, store: SqliteStore, userId: str
 
 export async function invokeTool(
   hub: DeviceHub, store: SqliteStore, ctx: InvokeContext,
-  tool: string, rawArgs: Record<string, unknown> | undefined, opts: { timeoutMs?: number; signal?: AbortSignal } = {},
+  tool: string, rawArgs: Record<string, unknown> | undefined, opts: { timeoutMs?: number; signal?: AbortSignal; modelHint?: string } = {},
 ): Promise<InvokeOutcome> {
   const args = { ...(rawArgs ?? {}) };
   const requested = typeof args.deviceId === 'string' && args.deviceId ? args.deviceId : undefined;
@@ -56,7 +56,9 @@ export async function invokeTool(
 
   const started = Date.now();
   try {
-    const result = await hub.call(deviceId, tool, args, { client: { name: ctx.clientId }, timeoutMs: opts.timeoutMs, signal: opts.signal });
+    const model = opts.modelHint?.trim();
+    const client = { name: ctx.clientId, ...(model && /^(?:gpt-|o[1-9]|claude-|gemini-|deepseek-|qwen)[a-z0-9._-]{0,63}$/i.test(model) ? { model } : {}) };
+    const result = await hub.call(deviceId, tool, args, { client, timeoutMs: opts.timeoutMs, signal: opts.signal });
     const ms = Date.now() - started;
     store.audit({ ts: started, user_id: ctx.userId, device_id: deviceId, client: ctx.clientId, tool, args_hash: argsHash(args), ok: result.isError ? 0 : 1, ms, error: null });
     store.touchDevice(deviceId);

@@ -6,7 +6,7 @@ import type WebSocket from 'ws';
 import { randomUUID } from 'node:crypto';
 import {
   DEFAULTS, BRC_PROTOCOL_VERSION, parseMessage, sanitizePluginSummary,
-  type AgentMessage, type RelayMessage, type DeviceInfo, type ToolDefinition, type ToolResult,
+  type AgentMessage, type RelayMessage, type CallMessage, type DeviceInfo, type ToolDefinition, type ToolResult,
   type PluginAdminMessage, type PluginStatusSummary,
 } from 'brc-shared';
 
@@ -168,7 +168,7 @@ export class DeviceHub {
   }
 
   /** Route a tool call to a device. Throws if offline or timed out. */
-  call(deviceId: string, tool: string, args: Record<string, unknown>, opts: { client?: { name?: string; version?: string }; timeoutMs?: number; signal?: AbortSignal } = {}): Promise<ToolResult> {
+  call(deviceId: string, tool: string, args: Record<string, unknown>, opts: { client?: CallMessage['client']; timeoutMs?: number; signal?: AbortSignal } = {}): Promise<ToolResult> {
     const dev = this.devices.get(deviceId);
     if (!dev) return Promise.reject(new Error(`DEVICE_OFFLINE: ${deviceId}`));
     if (!dev.tools.some((t) => t.name === tool)) return Promise.reject(new Error(`UNKNOWN_TOOL: ${tool}`));

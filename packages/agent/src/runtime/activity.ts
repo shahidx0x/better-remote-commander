@@ -15,6 +15,7 @@ export interface ActivityEvent {
     phase?: 'START' | 'OK' | 'ERROR';
     ms?: number;
     code?: string;
+    wrap?: boolean;
 }
 export function compactLine(s: string, limit = 180): string {
     return s.replace(/[\x00-\x1f\x7f-\x9f]/g, ' ')
@@ -43,7 +44,8 @@ export class ActivityLog {
     log(level: string, message: string): void {
         if (level === 'debug' && process.env.BRC_DEBUG !== '1')
             return;
-        this.record({ timestamp: new Date().toISOString(), level, message: compactLine(message) });
+        const wrap = level === 'debug' && message.startsWith('call_metadata ');
+        this.record({ timestamp: new Date().toISOString(), level, message: compactLine(message, wrap ? 2048 : 180), wrap });
     }
     tool(phase: 'START' | 'OK' | 'ERROR', tool: string, id: string, ms?: number, code?: string): void {
         tool = safeId(tool);
@@ -74,7 +76,7 @@ export class ActivityLog {
                 + (event.phase ? event.tool + (event.ms === undefined ? '' : '  ' + Math.round(event.ms) + 'ms')
                     + (event.code ? '  ' + event.code : '') : event.message)
             : '[' + hhmmss + '] ' + event.message;
-        line = compactLine(line, width);
+        line = compactLine(line, event.wrap ? 2060 : width);
         // Colors are attached only AFTER sanitizing untrusted log text.
         if (process.stdout.isTTY && !('NO_COLOR' in process.env) && process.env.BRC_COLOR !== '0') {
             const code = event.phase === 'ERROR' || event.level === 'error' ? '31'

@@ -33,7 +33,7 @@ const code = new URL(r.headers.get('location')).searchParams.get('code');
 const tok = await (await fetch(`${base}/token`, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: form({ grant_type: 'authorization_code', code, code_verifier: v, client_id: reg.client_id, redirect_uri: 'https://x/cb' }) })).json();
 const H = { authorization: `Bearer ${tok.access_token}`, 'content-type': 'application/json', accept: 'application/json, text/event-stream' };
 const rpc = async (id) => {
-  const res = await fetch(`${base}/mcp`, { method: 'POST', headers: H, body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'list_sessions', arguments: { deviceId } } }) });
+  const res = await fetch(`${base}/mcp`, { method: 'POST', headers: H, body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'run_command', arguments: { deviceId, command: 'echo brc-admin-ok', timeout_ms: 8000 } } }) });
   const text = await res.text();
   const m = text.match(/^data: (.+)$/m);
   return { status: res.status, body: m ? JSON.parse(m[1]) : JSON.parse(text) };
@@ -43,7 +43,7 @@ step('paused device refuses MCP calls', call.status === 200 && call.body?.result
 
 r = await post('/admin/device', { csrf, device_id: deviceId, action: 'resume' }, cookie);
 call = await rpc(2);
-step('resume device -> MCP calls work', call.status === 200 && call.body?.result?.isError !== true, `status ${call.status}`);
+step('resume device -> MCP calls work', call.status === 200 && call.body?.result?.isError === false && call.body?.result?.content?.[0]?.text?.includes('brc-admin-ok'), `status ${call.status}`);
 
 r = await post('/admin/device', { csrf, device_id: deviceId, action: 'rename', name: 'Eraydin-PC (renamed)' }, cookie);
 html = await (await fetch(`${base}/admin`, { headers: { cookie } })).text();

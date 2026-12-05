@@ -24,11 +24,11 @@ const rpc = async (method, params, id) => {
 };
 const devs = JSON.parse((await rpc('tools/call', { name: 'list_devices', arguments: {} }, 1)).content[0].text).devices;
 console.log('devices:', devs.map((d) => `${d.name}:${d.online ? 'online' : 'offline'}`).join(', '));
-const amb = await rpc('tools/call', { name: 'list_sessions', arguments: {} }, 2);
+const amb = await rpc('tools/call', { name: 'run_command', arguments: { command: 'echo brc-routing-ok', timeout_ms: 8000 } }, 2);
 console.log('call without deviceId ->', amb.isError ? `refused (${amb.content[0].text})` : 'ran (UNEXPECTED with 2 devices)');
 for (const d of devs.filter((x) => x.online)) {
   const cmd = d.platform?.startsWith('win') ? '(Get-CimInstance Win32_OperatingSystem).Caption' : 'uname -sr';
-  const o = await rpc('tools/call', { name: 'start_process', arguments: { deviceId: d.deviceId, command: cmd, timeout_ms: 8000 } }, 3);
+  const o = await rpc('tools/call', { name: 'run_command', arguments: { deviceId: d.deviceId, command: cmd, timeout_ms: 8000 } }, 3);
   const line = o.content[0].text.split('\n').find((l) => /Linux|Windows/.test(l)) ?? o.content[0].text.slice(0, 80);
   console.log(`${d.name} [${d.platform}] ->`, line.trim());
 }

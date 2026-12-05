@@ -44,7 +44,7 @@ export async function snapshot(file: string, offset = 0, length = 200, charOffse
     const oversized = selected.length > text.length, hasMore = oversized || offset + length < lines.length;
     return { path: file, sha256: sha256(bytes), sizeBytes: bytes.length, offset, length: Math.min(length, Math.max(0, lines.length - offset)), totalLines: lines.length, text, truncated: hasMore, moreLines: offset + length < lines.length, ...(oversized ? { note: 'This line range exceeded the character budget. Use charOffset/charLength and follow nextCharOffset to retrieve it completely.' } : {}) };
 }
-async function projectMap(raw: unknown) {
+export async function projectMap(raw: unknown) {
     const a = MapSchema.parse(raw), root = await rootPath(a.path), listed = await listProjectFiles(root);
     const extensions: Record<string, number> = {}, folders: Record<string, number> = {};
     for (const f of listed.files) {
@@ -59,7 +59,7 @@ async function outline(raw: unknown) {
     const matches = p.symbols.filter(s => !q || s.qualifiedName.toLowerCase().includes(q));
     return result({ path: p.path, sha256: p.sha256, language: p.language, provider: p.provider, syntaxSupported: p.syntaxSupported, syntaxVerified: p.syntaxVerified, ...(p.syntaxVerified ? {} : { syntaxNote: 'syntax not verified: lexical declaration candidates only' }), symbols: matches.slice(0, a.limit), imports: p.imports, syntax: p.diagnostics, truncated: p.truncated || matches.length > a.limit });
 }
-async function findSymbols(raw: unknown) {
+export async function findSymbols(raw: unknown) {
     const a = FindSchema.parse(raw), root = await rootPath(a.path), listed = await listProjectFiles(root), candidates = listed.files.filter(sourceCandidate);
     const matches: Record<string, unknown>[] = [], errors: Record<string, string>[] = [], q = a.query.toLowerCase();
     let scanned = 0, bytes = 0;

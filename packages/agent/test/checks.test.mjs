@@ -31,11 +31,11 @@ after(async () => { clearWorkspaceMemory(); await configManager.close(); await f
 
 test('check tools are advertised', () => {
   const names = listTools().map(t => t.name);
-  for (const n of ['discover_checks', 'run_project_checks']) assert.ok(names.includes(n), n);
+  assert.ok(names.includes('checks'));
   assert.equal(names.length, new Set(names).size);
 });
 test('discovery lists real scripts, excludes watch, never executes', async () => {
-  const d = ok(await callTool('discover_checks', { path: root }));
+  const d = ok(await callTool('checks', { action: 'discover', path: root }));
   assert.ok(d.candidates.some(c => c.name === 'test'));
   assert.ok(!d.candidates.some(c => c.name === 'test:watch'));
   assert.deepEqual(d.defaultChecks, ['test']);
@@ -43,22 +43,22 @@ test('discovery lists real scripts, excludes watch, never executes', async () =>
   assert.ok(!JSON.stringify(d).includes('DO_NOT_READ_ENV'));
   assert.equal(await fs.stat(f('build/ran.marker')).catch(() => null), null);
 });
-test('preview is default and unknown/duplicate names are rejected', async () => {
-  const p = ok(await callTool('run_project_checks', { path: root, scripts: ['test'] }));
+test('preview never executes and unknown/duplicate names are rejected', async () => {
+  const p = ok(await callTool('checks', { action: 'preview', path: root, scripts: ['test'] }));
   assert.equal(p.execute, false);
   assert.equal(await fs.stat(f('build/ran.marker')).catch(() => null), null);
-  fail(await callTool('run_project_checks', { path: root, scripts: ['missing'], execute: true }), 'UNKNOWN_CHECK');
-  fail(await callTool('run_project_checks', { path: root, scripts: ['test', 'test'], execute: true }), 'INVALID_ARGUMENT');
-  fail(await callTool('run_project_checks', { path: root, scripts: ['test; rm -rf /'], execute: true }), 'INVALID_ARGUMENT');
+  fail(await callTool('checks', { action: 'run', path: root, scripts: ['missing'] }), 'UNKNOWN_CHECK');
+  fail(await callTool('checks', { action: 'run', path: root, scripts: ['test', 'test'] }), 'INVALID_ARGUMENT');
+  fail(await callTool('checks', { action: 'run', path: root, scripts: ['test; rm -rf /'] }), 'INVALID_ARGUMENT');
 });
 test('execute really runs the child test process', async () => {
-  const r = ok(await callTool('run_project_checks', { path: root, scripts: ['test'], execute: true }));
+  const r = ok(await callTool('checks', { action: 'run', path: root, scripts: ['test'] }));
   assert.equal(r.passed, true); assert.equal(r.steps[0].exitCode, 0);
   assert.equal(await fs.readFile(f('build/ran.marker'), 'utf8'), 'ran-3');
   assert.match(r.steps[0].output, /pass 1|# pass/);
 });
 test('failing check reports its real exit code', async () => {
-  const r = await callTool('run_project_checks', { path: root, scripts: ['fail', 'test'], execute: true });
+  const r = await callTool('checks', { action: 'run', path: root, scripts: ['fail', 'test'] });
   assert.equal(r.isError, true);
   assert.equal(r.structuredContent.passed, false);
   assert.equal(r.structuredContent.steps[0].exitCode, 7);
@@ -66,22 +66,22 @@ test('failing check reports its real exit code', async () => {
   assert.equal(r.structuredContent.skipped, 1);
 });
 test('source mutation during checks invalidates the result', async () => {
-  const r = await callTool('run_project_checks', { path: root, scripts: ['mutate'], execute: true });
+  const r = await callTool('checks', { action: 'run', path: root, scripts: ['mutate'] });
   assert.equal(r.isError, true);
   assert.equal(r.structuredContent.sourceStableDuringChecks, false);
   assert.equal(r.structuredContent.error.code, 'VERIFICATION_CHANGED');
   await fs.writeFile(f('src/math.js'), 'exports.sum = (a, b) => a + b;\n');
 });
-test('workspace_batch checks[] run after commit only, validated before writes', async () => {
+test('edit_files checks[] run after commit only, validated before writes', async () => {
   const src = 'exports.sum = (a, b) => a + b;\n', next = 'exports.sum = (a, b) => b + a;\n';
   await fs.rm(f('build/ran.marker'), { force: true });
   const change = { path: 'src/math.js', expected_sha256: sha256(src), content: next };
-  const dry = ok(await callTool('workspace_batch', { path: root, changes: [change], checks: ['test'] }));
+  const dry = ok(await callTool('edit_files', { path: root, changes: [change], checks: ['test'] }));
   assert.equal(dry.checks, null); assert.equal(dry.checksSkipped, 1);
   assert.equal(await fs.stat(f('build/ran.marker')).catch(() => null), null);
-  fail(await callTool('workspace_batch', { path: root, dryRun: false, changes: [change], checks: ['nope'] }), 'UNKNOWN_CHECK');
+  fail(await callTool('edit_files', { path: root, dryRun: false, changes: [change], checks: ['nope'] }), 'UNKNOWN_CHECK');
   assert.equal(await fs.readFile(f('src/math.js'), 'utf8'), src);
-  const r = ok(await callTool('workspace_batch', { path: root, dryRun: false, changes: [change], checks: ['test'] }));
+  const r = ok(await callTool('edit_files', { path: root, dryRun: false, changes: [change], checks: ['test'] }));
   assert.equal(r.checks.passed, true);
   assert.equal(await fs.readFile(f('src/math.js'), 'utf8'), next);
   assert.equal(await fs.readFile(f('build/ran.marker'), 'utf8'), 'ran-3');
@@ -91,7 +91,7 @@ test('instruction files are data and never executed or used to select checks', a
   const c = await instructionContext(root, f('src/math.js'), 20000);
   const a = c.instructions.find(i => i.path === 'AGENTS.md');
   assert.ok(a); assert.match(a.trust, /untrusted|data|not/i);
-  const d = ok(await callTool('discover_checks', { path: root }));
+  const d = ok(await callTool('checks', { action: 'discover', path: root }));
   assert.ok(!d.candidates.some(x => /rm -rf/.test(x.command ?? '')));
 });
 test('preferences are session-only by default; persistence is hash protected; secrets rejected', async () => {

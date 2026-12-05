@@ -80,7 +80,7 @@ ${d.online && d.supported ? `<a href="/admin/marketplace?device=${encodeURICompo
     const list = d.plugins.length ? d.plugins.map((p) => pluginRow(d, p, csrf)).join('') : '<p class="muted">No plugins.</p>';
     return `<div class="panel" id="plugins-${esc(d.device_id)}" style="margin-bottom:12px">${head}${list}</div>`;
   }).join('');
-  return `<div class="section" id="plugins"><div class="section-head"><div><h2>Plugins</h2><p>Extra MCP servers on your devices, reachable by the AI through list_plugin_tools / call_plugin_tool.</p></div><a href="/admin/marketplace"><button class="primary">Marketplace</button></a></div>
+  return `<div class="section" id="plugins"><div class="section-head"><div><h2>Plugins</h2><p>Manage optional plugins installed on your paired devices.</p></div><a href="/admin/marketplace"><button class="primary">Marketplace</button></a></div>
 ${blocks || '<div class="panel"><p>No devices.</p></div>'}</div>`;
 }
 

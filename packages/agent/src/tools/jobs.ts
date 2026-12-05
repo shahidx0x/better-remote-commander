@@ -23,6 +23,7 @@ import { z } from 'zod';
 import { zodToJsonSchema } from 'zod-to-json-schema';
 import { runCommandCore } from './brc-tools.js';
 import { homeDir } from '../transport/pairing.js';
+import { getCallContext, withCallContext, type CallContext } from '../context.js';
 import type { ServerResult } from '../core/types.js';
 import type { ToolDefinition } from '../core/tool-definitions.js';
 
@@ -41,12 +42,12 @@ const KEEP_IN_MEMORY = 64;
 const MAX_MCP_JOB_OUTPUT = 128_000;
 const KEEP_ON_DISK = 500;
 
-export const JOB_TOOL_NAMES = new Set(['spawn_job', 'wait_jobs', 'get_job', 'list_jobs', 'cancel_job', 'run_parallel']);
+export const JOB_TOOL_NAMES = new Set(['jobs', 'spawn_job', 'wait_jobs', 'get_job', 'list_jobs', 'cancel_job', 'run_parallel']);
 
 // One enormous combined job report can break an MCP client's message stream.
 const capJobReply=(s:string):string=>s.length<=MAX_MCP_JOB_OUTPUT?s:
   s.slice(0,MAX_MCP_JOB_OUTPUT-360)+
-  '\n[OUTPUT TRUNCATED: MCP job response reached 128000 characters. Request fewer jobs, smaller output_chars, or use get_job with step_offset/step_limit. Already-started jobs are not cancelled; inspect them before retrying mutations.]';
+  '\n[OUTPUT TRUNCATED: MCP job response reached 128000 characters. Request fewer jobs, smaller output_chars, or use jobs with action=get and step_offset/step_limit. Already-started jobs are not cancelled; inspect them before retrying mutations.]';
 const text = (t: string, isError = false): ServerResult => ({
   content: [{ type: 'text', text: capJobReply(t) }], ...(isError ? { isError: true } : {})
 });
@@ -69,7 +70,7 @@ const CommandStepSchema = z.object({
 });
 
 const ToolStepSchema = z.object({
-  tool: z.string().min(1).describe('Name of any BRC tool, e.g. read_file, edit_block, start_search, git_diff, run_command.'),
+  tool: z.string().min(1).describe('Name of a device tool, e.g. read_files, search, git, run_command. Jobs cannot nest.'),
   args: z.record(z.unknown()).optional().default({}).describe('Arguments for that tool, exactly as you would pass them directly.'),
   label: z.string().max(120).optional(),
 });
@@ -82,7 +83,7 @@ export const SpawnJobArgsSchema = z.object({
   cwd: z.string().optional().describe('Working directory for the command shortcut.'),
   steps: z.array(StepSchema).min(1).max(50).optional().describe('Sequence run in order: each item is {command, cwd?, timeout_ms?} or {tool, args}.'),
   label: z.string().max(120).optional().describe('Short human name shown in results, e.g. "unit tests".'),
-  group: z.string().max(60).optional().describe('Group name; wait_jobs/cancel_job/list_jobs can target a whole group.'),
+  group: z.string().max(60).optional().describe('Group name; Wait, cancel or list can target a group.'),
   continue_on_error: z.boolean().optional().default(false).describe('Keep running later steps after a failed step (default: stop).'),
   timeout_ms: z.number().int().min(1_000).max(MAX_JOB_TIMEOUT_MS).optional().default(DEFAULT_JOB_TIMEOUT_MS)
     .describe(`Whole-job time limit (default ${DEFAULT_JOB_TIMEOUT_MS / 60_000} min, max ${MAX_JOB_TIMEOUT_MS / 3_600_000} h).`),
@@ -155,6 +156,7 @@ interface Job {
   abort?: AbortController;
   cancelRequested?: boolean;
   timedOut?: boolean;
+  context?: Pick<CallContext, 'client' | 'remote'>;
   done?: Promise<void>;
   resolveDone?: () => void;
 }
@@ -177,6 +179,7 @@ function stepName(s: Step): string {
 }
 
 function createJob(steps: Step[], opts: { label?: string; group?: string; continueOnError?: boolean; timeoutMs?: number }): Job {
+  const caller = getCallContext();
   const job: Job = {
     id: newId(),
     label: opts.label,
@@ -190,6 +193,7 @@ function createJob(steps: Step[], opts: { label?: string; group?: string; contin
     createdAt: Date.now(),
     reported: false,
     abort: new AbortController(),
+    context: { client: caller?.client ?? null, remote: caller?.remote ?? false },
   };
   job.done = new Promise<void>((r) => { job.resolveDone = r; });
   jobs.set(job.id, job);
@@ -204,16 +208,6 @@ function resultText(r: ServerResult): string {
     : s;
 }
 
-function abortable<T>(p: Promise<T>, signal: AbortSignal, onAbort: () => T): Promise<T> {
-  if (signal.aborted) return Promise.resolve(onAbort());
-  return new Promise<T>((resolve, reject) => {
-    const h = () => resolve(onAbort());
-    signal.addEventListener('abort', h, { once: true });
-    p.then((v) => { signal.removeEventListener('abort', h); resolve(v); },
-      (e) => { signal.removeEventListener('abort', h); reject(e); });
-  });
-}
-
 async function execStep(step: Step, signal: AbortSignal, remainingMs: number): Promise<ServerResult> {
   if ('command' in step) {
     return runCommandCore(
@@ -222,13 +216,18 @@ async function execStep(step: Step, signal: AbortSignal, remainingMs: number): P
     );
   }
   if (JOB_TOOL_NAMES.has(step.tool)) return text(`Tool "${step.tool}" cannot be used inside a job.`, true);
-  if (step.tool === 'run_command') {
+  if (step.tool === 'run_command' && step.args.program === undefined && (step.args.action === undefined || step.args.action === 'run') && step.args.sessionId === undefined && step.args.argv === undefined) {
     const a = step.args as Record<string, unknown>;
     const t = typeof a.timeout_ms === 'number' ? Math.min(a.timeout_ms, remainingMs) : remainingMs;
     return runCommandCore({ ...a, timeout_ms: Math.max(1, t) }, { maxTimeoutMs: remainingMs, signal, failOnNonZero: true });
   }
   if (!executor) return text('Job executor not initialised', true);
-  return abortable(executor(step.tool, step.args as Record<string, unknown>), signal, () => text('CANCELLED', true));
+  const response = await executor(step.tool, step.args);
+  const detail = response.structuredContent as { exitCode?: unknown } | undefined;
+  if (step.tool === 'run_command' && typeof detail?.exitCode === 'number' && detail.exitCode !== 0) {
+    return { ...response, isError: true };
+  }
+  return response;
 }
 
 async function runJob(job: Job): Promise<void> {
@@ -246,7 +245,10 @@ async function runJob(job: Job): Promise<void> {
       const t0 = Date.now();
       let res: ServerResult;
       try {
-        res = await execStep(step, signal, Math.max(1, job.timeoutMs - (t0 - job.startedAt)));
+        const deadline = job.startedAt + job.timeoutMs;
+        const { client, remote } = job.context ?? { client: null, remote: false };
+        res = await withCallContext({ id: job.id + ':' + i, client, remote, signal, deadline, depth: 1 },
+          () => execStep(step, signal, Math.max(1, deadline - t0)));
       } catch (e) {
         res = text(`Error: ${e instanceof Error ? e.message : String(e)}`, true);
       }
@@ -314,7 +316,7 @@ function cancel(job: Job): boolean {
 // Persistence (best effort)
 // ---------------------------------------------------------------------------
 function serialisable(job: Job) {
-  const { abort, done, resolveDone, cancelRequested, timedOut, ...rest } = job;
+  const { abort, done, resolveDone, cancelRequested, timedOut, context, ...rest } = job;
   return rest;
 }
 
@@ -360,7 +362,7 @@ function clip(s: string, max: number): string {
   if (s.length <= max) return s;
   const head = Math.floor(max * 0.3);
   const tail = max - head;
-  return `${s.slice(0, head)}\n[... ${s.length - max} chars omitted; use get_job for more ...]\n${s.slice(-tail)}`;
+  return `${s.slice(0, head)}\n[... ${s.length - max} chars omitted; use jobs with action=get for more ...]\n${s.slice(-tail)}`;
 }
 
 function headline(j: Job): string {
@@ -388,7 +390,7 @@ function detail(j: Job, outputChars: number, stepOffset=0, stepLimit=10): string
     s+=head+body;rendered++;
   }
   const next=stepOffset+rendered;
-  if(next<j.results.length)s+=`\n[MORE JOB STEPS: ${j.results.length-next} results remain. Call get_job({id:"${j.id}",step_offset:${next},step_limit:${stepLimit},output_chars:${Math.min(outputChars,8000)}}).]`;
+  if(next<j.results.length)s+=`\n[MORE JOB STEPS: ${j.results.length-next} results remain. Call jobs({action:"get",id:"${j.id}",step_offset:${next},step_limit:${stepLimit},output_chars:${Math.min(outputChars,8000)}}).]`;
   const skipped = j.steps.length - j.results.length;
   if (isFinished(j) && skipped > 0) s += `\n  (${skipped} step(s) not run)`;
   return s;
@@ -419,14 +421,14 @@ function summary(picked: Job[], outputChars: number, missing: string[] = []): st
     s+=report;displayed.push(j);
   }
   if(displayed.length<fresh.length)
-    s+=`\n[MORE JOB REPORTS: ${fresh.length-displayed.length} not yet shown. Call wait_jobs again with this group or fewer ids; these reports remain unreported.]`;
+    s+=`\n[MORE JOB REPORTS: ${fresh.length-displayed.length} not yet shown. Call jobs with action=wait again with this group or fewer ids; these reports remain unreported.]`;
   if (old.length) {
     const report='\n\nAlready reported earlier:\n'+old.map(j=>'  '+headline(j)).join('\n');
     s+=report.slice(0,Math.max(0,MAX_MCP_JOB_OUTPUT-s.length-200));
   }
   if (running.length || queued.length) {
     s += `\n\nStill in progress:\n${[...running, ...queued].map((j) => `  ${headline(j)}`).join('\n')}`;
-    s += '\nCall wait_jobs again to keep waiting.';
+    s += '\nCall jobs with action=wait again to keep waiting.';
   }
   for (const j of displayed) j.reported = true;
   return capJobReply(s);
@@ -450,22 +452,23 @@ async function waitUntil(picked: Job[], cond: () => boolean, timeoutMs: number):
 // ---------------------------------------------------------------------------
 export async function handleSpawnJob(args: unknown): Promise<ServerResult> {
   const parsed = SpawnJobArgsSchema.safeParse(args);
-  if (!parsed.success) return text(`Invalid arguments for spawn_job: ${parsed.error.message}`, true);
+  if (!parsed.success) return text(`Invalid arguments for jobs start: ${parsed.error.message}`, true);
   const a = parsed.data;
   const steps: Step[] = [...(a.command ? [{ command: a.command, cwd: a.cwd }] : []), ...(a.steps ?? [])];
-  if (!steps.length) return text('spawn_job needs "command" or "steps".', true);
+  if (!steps.length) return text('jobs start needs "command" or "steps".', true);
   const bad = steps.find((s) => 'tool' in s && JOB_TOOL_NAMES.has(s.tool));
   if (bad) return text(`Tool "${(bad as { tool: string }).tool}" cannot be used inside a job.`, true);
   await loadHistory();
   const job = createJob(steps, { label: a.label, group: a.group, continueOnError: a.continue_on_error, timeoutMs: a.timeout_ms });
   enqueue(job);
   const pos = job.status === 'queued' ? ` (queued: ${MAX_CONCURRENT_JOBS} jobs run at once)` : '';
-  return text(`Started job ${job.id}${job.label ? ` "${job.label}"` : ''}${job.group ? ` in group ${job.group}` : ''} with ${steps.length} step(s)${pos}.\nUse wait_jobs to collect the result.`);
+  const report = text(`Started job ${job.id}${job.label ? ` "${job.label}"` : ''}${job.group ? ` in group ${job.group}` : ''} with ${steps.length} step(s)${pos}.\nUse jobs with action=wait to collect the result.`);
+  return { ...report, structuredContent: { id: job.id, group: job.group, status: job.status } };
 }
 
 export async function handleWaitJobs(args: unknown): Promise<ServerResult> {
   const parsed = WaitJobsArgsSchema.safeParse(args);
-  if (!parsed.success) return text(`Invalid arguments for wait_jobs: ${parsed.error.message}`, true);
+  if (!parsed.success) return text(`Invalid arguments for jobs wait: ${parsed.error.message}`, true);
   const a = parsed.data;
   await loadHistory();
   const { picked, missing } = select(a);
@@ -479,7 +482,7 @@ export async function handleWaitJobs(args: unknown): Promise<ServerResult> {
 
 export async function handleGetJob(args: unknown): Promise<ServerResult> {
   const parsed = GetJobArgsSchema.safeParse(args);
-  if (!parsed.success) return text(`Invalid arguments for get_job: ${parsed.error.message}`, true);
+  if (!parsed.success) return text(`Invalid arguments for jobs get: ${parsed.error.message}`, true);
   await loadHistory();
   const j = jobs.get(parsed.data.id);
   if (!j) return text(`Unknown job id: ${parsed.data.id}`, true);
@@ -490,7 +493,7 @@ export async function handleGetJob(args: unknown): Promise<ServerResult> {
 
 export async function handleListJobs(args: unknown): Promise<ServerResult> {
   const parsed = ListJobsArgsSchema.safeParse(args);
-  if (!parsed.success) return text(`Invalid arguments for list_jobs: ${parsed.error.message}`, true);
+  if (!parsed.success) return text(`Invalid arguments for jobs list: ${parsed.error.message}`, true);
   const a = parsed.data;
   await loadHistory();
   let list = [...jobs.values()];
@@ -506,9 +509,9 @@ export async function handleListJobs(args: unknown): Promise<ServerResult> {
 
 export async function handleCancelJob(args: unknown): Promise<ServerResult> {
   const parsed = CancelJobArgsSchema.safeParse(args);
-  if (!parsed.success) return text(`Invalid arguments for cancel_job: ${parsed.error.message}`, true);
+  if (!parsed.success) return text(`Invalid arguments for jobs cancel: ${parsed.error.message}`, true);
   const a = parsed.data;
-  if (!a.all && !a.ids?.length && !a.group) return text('cancel_job needs ids, group or all=true.', true);
+  if (!a.all && !a.ids?.length && !a.group) return text('jobs cancel needs ids, group or all=true.', true);
   const picked = a.all ? [...jobs.values()] : select(a).picked;
   const cancelled = picked.filter(cancel);
   await Promise.race([Promise.all(cancelled.map((j) => j.done)), new Promise((r) => setTimeout(r, 5_000))]);

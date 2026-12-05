@@ -217,6 +217,10 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           {
+            if [[ -f "docs/releases/v$VERSION.md" ]]; then
+              cat "docs/releases/v$VERSION.md"
+              echo
+            fi
             echo "## Install"
             echo '```'
             echo "npm i -g brc-agent"

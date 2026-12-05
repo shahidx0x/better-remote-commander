@@ -11,7 +11,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const scratch = mkdtempSync(path.join(realpathSync.native(tmpdir()), 'brc-fast-'));
 process.env.BRC_HOME = path.join(scratch, 'home');
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
-const { callTool } = await import(pathToFileURL(path.join(repo, 'packages/agent/dist/index.js')).href);
+const { callTool } = await import('./fixtures/internal-tools.mjs');
 const out = (r) => r.content.map((c) => c.text ?? '').join('\n');
 
 async function readlineLines(p) {

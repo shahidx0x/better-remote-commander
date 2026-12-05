@@ -64,7 +64,7 @@ async function relayWith(env){
   const token=relay.store.issueDeviceToken('pc1',user.id,'PC','linux');
   const agent=new WebSocket(base.replace('http','ws')+'/ws',{headers:{Authorization:'Bearer '+token}});
   await new Promise(r=>agent.on('open',r));
-  agent.send(JSON.stringify({type:'hello',protocol:BRC_PROTOCOL_VERSION,device:{deviceId:'pc1',name:'PC',platform:'linux',arch:'x64',hostname:'h',agentVersion:'1',coreVersion:'1'},tools:[{name:'read_file',description:'r',inputSchema:{type:'object',properties:{}}}]}));
+  agent.send(JSON.stringify({type:'hello',protocol:BRC_PROTOCOL_VERSION,device:{deviceId:'pc1',name:'PC',platform:'linux',arch:'x64',hostname:'h',agentVersion:'1',coreVersion:'1'},tools:[{name:'read_files',description:'r',inputSchema:{type:'object',properties:{}}}]}));
   await new Promise(r=>setTimeout(r,200));
   const login=await fetch(base+'/auth/login',{method:'POST',redirect:'manual',headers:{'content-type':'application/x-www-form-urlencoded'},body:new URLSearchParams({username:'admin',password:'pw',returnTo:'/admin'})});
   const cookie=(login.headers.get('set-cookie')??'').split(';')[0];
@@ -76,33 +76,16 @@ async function relayWith(env){
   return {mint,rpc,external,done};
 }
 
-test('relay: tool hidden and never called without token; advertised with token; read-only links never get it',async()=>{
-  let r=await relayWith({BRC_SKILLS:'1',BRC_SKILLS_API_TOKEN:undefined});
+test('relay: catalog queries cannot be invoked through MCP even with a token',async()=>{
+  const r=await relayWith({BRC_SKILLS:'1',BRC_SKILLS_API_TOKEN:'tok'});
   try{
-    const url=await r.mint('full');
-    const names=(await r.rpc(url,'tools/list',{})).result.tools.map(t=>t.name);
-    assert.ok(names.includes('list_skills'));assert.ok(!names.includes('search_skills_catalog'));
-    await r.rpc(url,'tools/call',{name:'search_skills_catalog',arguments:{query:'react'}});
-    assert.deepEqual(r.external,[],'no outbound request');
-  }finally{await r.done();}
-  r=await relayWith({BRC_SKILLS:'1',BRC_SKILLS_API_TOKEN:'tok'});
-  try{
-    const url=await r.mint('full');
-    const names=(await r.rpc(url,'tools/list',{})).result.tools.map(t=>t.name);
-    assert.ok(names.includes('search_skills_catalog'));
-    const out=await r.rpc(url,'tools/call',{name:'search_skills_catalog',arguments:{query:'react'}});
-    assert.equal(JSON.parse(out.result.content[0].text).skills[0].id,'a/b/c');
-    assert.equal(r.external.length,1);assert.match(r.external[0],/^https:\/\/skills\.sh\/api\/v1\//);
-    const ro=await r.mint('read');
-    assert.ok(!(await r.rpc(ro,'tools/list',{})).result.tools.some(t=>t.name==='search_skills_catalog'));
-    const blocked=await r.rpc(ro,'tools/call',{name:'search_skills_catalog',arguments:{query:'react'}});
-    assert.match(blocked.result.content[0].text,/READ_ONLY_CONNECTION/);
-    assert.equal(r.external.length,1);
-  }finally{await r.done();}
-  // skills disabled: token alone does nothing
-  r=await relayWith({BRC_SKILLS:undefined,BRC_SKILLS_API_TOKEN:'tok'});
-  try{
-    const names=(await r.rpc(await r.mint('full'),'tools/list',{})).result.tools.map(t=>t.name);
-    assert.ok(!names.includes('search_skills_catalog'));
+    for(const url of [await r.mint('full'),await r.mint('read')]){
+      const names=(await r.rpc(url,'tools/list',{})).result.tools.map(tool=>tool.name);
+      assert.ok(!names.includes('search_skills_catalog'));
+      const out=await r.rpc(url,'tools/call',{name:'search_skills_catalog',arguments:{query:'react'}});
+      assert.equal(out.result.isError,true);
+      assert.match(out.result.content[0].text,/UNKNOWN_TOOL/);
+    }
+    assert.deepEqual(r.external,[]);
   }finally{await r.done();}
 });

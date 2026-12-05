@@ -86,7 +86,7 @@ export interface CallMessage {
   id: string;
   tool: string;
   args: Record<string, unknown>;
-  client?: { name?: string; version?: string };
+  client?: { name?: string; version?: string; model?: string };
   timeoutMs?: number;
 }
 

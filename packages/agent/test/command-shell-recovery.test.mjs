@@ -15,7 +15,7 @@ await fs.mkdir(project,{recursive:true});
 const {configManager}=await import('../dist/core/config-manager.js');
 await configManager.setValue('allowedDirectories',[scratch]);
 if(process.platform==='win32')await configManager.setValue('defaultShell','powershell.exe');
-const {callTool}=await import('../dist/dispatcher.js');
+const {callTool}=await import('./fixtures/internal-tools.mjs');
 const read=r=>r.content.map(c=>c.text??'').join('\n');
 after(async()=>{
   await configManager.close();

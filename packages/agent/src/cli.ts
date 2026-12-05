@@ -27,6 +27,7 @@ applyLegacyEnv();
 import { WsClient } from './transport/ws-client.js';
 import { pairDevice, loadCredentials, clearCredentials, type DeviceCredentials } from './transport/pairing.js';
 import { callTool, listTools } from './dispatcher.js';
+import { closeCommandSessions } from './tools/command-session.js';
 import { VERSION as CORE_VERSION } from './core/version.js';
 import { setCurrentClient } from './context.js';
 import { activity } from './runtime/activity.js';
@@ -219,7 +220,8 @@ function start(c: DeviceCredentials): void {
       const fresh = await pairDevice({ relayUrl: c.relayUrl, name: c.name, deviceId: c.deviceId, openBrowser: !connection.noBrowser, log: (m) => console.log(m), signal: runningAbort.signal });
       if (shuttingDown || client !== next) return true;
       next.stop();
-      start(fresh);
+      await closeCommandSessions();
+      if (!shuttingDown && client === next) start(fresh);
       return true;
     },
   });
@@ -258,7 +260,8 @@ async function openSettings(): Promise<void> {
     if (!next && forgotten) { shutdown('Saved connection forgotten'); return; }
     if (next && (forgotten || next.relayUrl !== activeCredentials.relayUrl || next.deviceId !== activeCredentials.deviceId || next.deviceToken !== activeCredentials.deviceToken)) {
       paused.stop();
-      start(next);
+      await closeCommandSessions();
+      if (!shuttingDown) start(next);
     }
   } catch (error) {
     if (!shuttingDown) console.error(`Settings: ${error instanceof Error ? error.message : 'Connection setup failed.'}`);
@@ -288,6 +291,7 @@ function shutdown(reason: string): void {
   Promise.allSettled([
     import('./core/config-manager.js').then(({ configManager }) => configManager.flush()),
     import('./plugins/host.js').then(({ stopAllPlugins }) => stopAllPlugins()),
+    closeCommandSessions(),
     activity.close(),
   ]).finally(() => { clearTimeout(timer); setTimeout(exit, 50); });
 }

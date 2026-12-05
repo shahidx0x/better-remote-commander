@@ -12,7 +12,7 @@ process.env.BRC_HOME = path.join(scratch, 'agent');
 process.env.BRC_LOG_LEVEL = 'silent';
 const { configManager } = await import('../dist/core/config-manager.js');
 await configManager.setValue('allowedDirectories', [root]);
-const { callTool, listTools } = await import('../dist/dispatcher.js');
+const { callTool, listTools } = await import('./fixtures/internal-tools.mjs');
 const { codeGraph } = await import('../dist/runtime/code-graph.js');
 const { projectIndex } = await import('../dist/runtime/project-index.js');
 const { clearCodeCache } = await import('../dist/runtime/code-structure.js');

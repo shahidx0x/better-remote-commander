@@ -6,7 +6,7 @@ import path from 'node:path';
 import {mkdtempSync} from 'node:fs';
 import {randomUUID} from 'node:crypto';
 process.env.BRC_HOME = mkdtempSync(path.join(os.tmpdir(), 'brc-home-'));
-const {callTool,listTools} = await import('../dist/dispatcher.js');
+const {callTool,listTools} = await import('./fixtures/internal-tools.mjs');
 const {withCallContext} = await import('../dist/context.js');
 const {default: sharp} = await import('sharp');
 const body = r => r.structuredContent;

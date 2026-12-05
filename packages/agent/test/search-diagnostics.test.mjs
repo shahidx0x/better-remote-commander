@@ -12,7 +12,7 @@ process.env.BRC_LOG_LEVEL='silent';
 await fs.mkdir(root,{recursive:true});
 const {configManager}=await import('../dist/core/config-manager.js');
 await configManager.setValue('allowedDirectories',[root]);
-const {callTool}=await import('../dist/dispatcher.js');
+const {callTool}=await import('./fixtures/internal-tools.mjs');
 const {searchManager}=await import('../dist/core/search-manager.js');
 const {searchErrorCode}=await import('../dist/runtime/search-diagnostics.js');
 const txt=r=>r.content.map(c=>c.text??'').join('\n');

@@ -22,7 +22,7 @@ const page=await (await fetch(base+'/auth/links',{headers:{cookie}})).text();
 csrf=page.match(/name="csrf" value="([^"]+)"/)[1];
 const user=relay.store.getUserByName('admin');
 const token=relay.store.issueDeviceToken('pc1',user.id,'PC','linux');
-const tools=['read_file','write_file','run_command','git_status','call_plugin_tool'].map(name=>({name,description:name,inputSchema:{type:'object',properties:{}}}));
+const tools=['read_files','edit_files','run_command','git','call_plugin_tool'].map(name=>({name,description:name,inputSchema:{type:'object',properties:{}}}));
 agent=new WebSocket(base.replace('http','ws')+'/ws',{headers:{Authorization:'Bearer '+token}});
 await new Promise(r=>agent.on('open',r));
 agent.send(JSON.stringify({type:'hello',protocol:BRC_PROTOCOL_VERSION,device:{deviceId:'pc1',name:'PC',platform:'linux',arch:'x64',hostname:'h',agentVersion:'1',coreVersion:'1'},tools}));
@@ -52,23 +52,23 @@ test('read-only link lists only read tools and blocks writes by name',async()=>{
   const url=(await mint('read'))[1];
   const list=await rpc(url,'tools/list',{});
   const names=list.body.result.tools.map(t=>t.name);
-  assert.ok(names.includes('read_file')&&names.includes('git_status'));
-  for(const bad of ['write_file','run_command','call_plugin_tool'])assert.ok(!names.includes(bad),bad);
+  assert.ok(names.includes('read_files')&&names.includes('git'));
+  for(const bad of ['edit_files','run_command','call_plugin_tool'])assert.ok(!names.includes(bad),bad);
   const before=calls.length;
-  for(const bad of ['write_file','run_command','call_plugin_tool']){
+  for(const bad of ['edit_files','run_command']){
     const r=await rpc(url,'tools/call',{name:bad,arguments:{}});
     assert.equal(r.body.result.isError,true);assert.match(r.body.result.content[0].text,/READ_ONLY_CONNECTION/);
   }
-  const url2=await rpc(url,'tools/call',{name:'read_file',arguments:{path:'/x',isUrl:true}});
+  const url2=await rpc(url,'tools/call',{name:'read_files',arguments:{path:'.',files:[{path:'x'}],isUrl:true}});
   assert.equal(url2.body.result.isError,true);
   assert.equal(calls.length,before,'blocked calls never reached the device');
-  const ok=await rpc(url,'tools/call',{name:'read_file',arguments:{path:'/x'}});
-  assert.equal(ok.body.result.content[0].text,'ok:read_file');
+  const ok=await rpc(url,'tools/call',{name:'read_files',arguments:{path:'.',files:[{path:'x'}]}});
+  assert.equal(ok.body.result.content[0].text,'ok:read_files');
 });
 test('full link exposes all tools',async()=>{
   const url=(await mint('full'))[1];
   const names=(await rpc(url,'tools/list',{})).body.result.tools.map(t=>t.name);
-  assert.ok(names.includes('write_file')&&names.includes('run_command'));
+  assert.ok(names.includes('edit_files')&&names.includes('run_command'));
 });
 test('revocation applies to the very next request; bad keys are 404',async()=>{
   const m=await mint('read');const url=m[1];

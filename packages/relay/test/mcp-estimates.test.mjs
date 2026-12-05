@@ -25,7 +25,7 @@ test('disabled estimator spawns no worker, does nothing, writes nothing',async()
   try{
     const e=new McpTrafficEstimator(store,()=>{},false);
     assert.equal(e.enabled,false);assert.equal(e.active,false);
-    e.track('u1','read_file',{path:SECRET},{content:[{type:'text',text:SECRET}]});
+    e.track('u1','read_files',{path:SECRET},{content:[{type:'text',text:SECRET}]});
     e.flush();await e.close();
     assert.deepEqual(store.mcpEstimateDays('u1','2000-01-01'),[]);
   }finally{store.close();rmSync(dir,{recursive:true,force:true});}
@@ -52,7 +52,7 @@ test('enabled estimator aggregates counts per user/day in a worker, batches writ
     const e=new McpTrafficEstimator(store,()=>{},true);
     assert.equal(e.active,true);
     const t0=Date.now();
-    for(let i=0;i<5;i++)e.track('u1','read_file',{path:SECRET+i},{content:[{type:'text',text:'file contents '+SECRET}]});
+    for(let i=0;i<5;i++)e.track('u1','read_files',{path:SECRET+i},{content:[{type:'text',text:'file contents '+SECRET}]});
     e.track('u2','run_command',{command:'echo '+SECRET},{content:[{type:'text',text:'ok'}]});
     assert.ok(Date.now()-t0<50,'track() returns immediately');
     assert.deepEqual(store.mcpEstimateDays('u1','2000-01-01'),[],'nothing written synchronously');
@@ -92,7 +92,7 @@ test('relay: off by default (no data, no usage section); enabled via env records
     const token=relay.store.issueDeviceToken('pc1',user.id,'PC','linux');
     const agent=new WebSocket(base.replace('http','ws')+'/ws',{headers:{Authorization:'Bearer '+token}});
     await new Promise(r=>agent.on('open',r));
-    agent.send(JSON.stringify({type:'hello',protocol:BRC_PROTOCOL_VERSION,device:{deviceId:'pc1',name:'PC',platform:'linux',arch:'x64',hostname:'h',agentVersion:'1',coreVersion:'1'},tools:[{name:'read_file',description:'r',inputSchema:{type:'object',properties:{}}}]}));
+    agent.send(JSON.stringify({type:'hello',protocol:BRC_PROTOCOL_VERSION,device:{deviceId:'pc1',name:'PC',platform:'linux',arch:'x64',hostname:'h',agentVersion:'1',coreVersion:'1'},tools:[{name:'read_files',description:'r',inputSchema:{type:'object',properties:{}}}]}));
     agent.on('message',d=>{const m=JSON.parse(d);if(m.type==='call')agent.send(JSON.stringify({type:'result',id:m.id,result:{content:[{type:'text',text:'contents '+SECRET}]}}));});
     await new Promise(r=>setTimeout(r,200));
     const login=await fetch(base+'/auth/login',{method:'POST',redirect:'manual',headers:{'content-type':'application/x-www-form-urlencoded'},body:new URLSearchParams({username:'admin',password:'pw',returnTo:'/admin'})});
@@ -101,7 +101,7 @@ test('relay: off by default (no data, no usage section); enabled via env records
     const csrf=links.match(/name="csrf" value="([^"]+)"/)[1];
     const mint=await fetch(base+'/auth/links',{method:'POST',headers:{cookie,'content-type':'application/x-www-form-urlencoded'},body:new URLSearchParams({csrf,name:'n',mode:'full',days:'1'})});
     const url=base+'/c/'+(await mint.text()).match(/(brc_link_[A-Za-z0-9_-]{43})/)[1]+'/mcp';
-    const r=await fetch(url,{method:'POST',headers:{'content-type':'application/json',accept:'application/json, text/event-stream'},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'read_file',arguments:{path:SECRET}}})});
+    const r=await fetch(url,{method:'POST',headers:{'content-type':'application/json',accept:'application/json, text/event-stream'},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'read_files',arguments:{path:'.',files:[{path:SECRET}]}}})});
     assert.match(await r.text(),/contents SECRET-MARKER/,'tool result is delivered unchanged');
     agent.terminate();relay.http.closeAllConnections();await relay.close();
     const s=new SqliteStore(dbFile);const rows=s.mcpEstimateDays(user.id,'2000-01-01');s.close();

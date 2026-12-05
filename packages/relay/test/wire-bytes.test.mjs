@@ -23,7 +23,7 @@ async function run({env,model,observer}){
   const token=relay.store.issueDeviceToken('pc1',user.id,'PC','linux');
   const agent=new WebSocket(base.replace('http','ws')+'/ws',{headers:{Authorization:'Bearer '+token}});
   await new Promise(r=>agent.on('open',r));
-  agent.send(JSON.stringify({type:'hello',protocol:BRC_PROTOCOL_VERSION,device:{deviceId:'pc1',name:'PC',platform:'linux',arch:'x64',hostname:'h',agentVersion:'1',coreVersion:'1'},tools:[{name:'read_file',description:'r',inputSchema:{type:'object',properties:{}}}]}));
+  agent.send(JSON.stringify({type:'hello',protocol:BRC_PROTOCOL_VERSION,device:{deviceId:'pc1',name:'PC',platform:'linux',arch:'x64',hostname:'h',agentVersion:'1',coreVersion:'1'},tools:[{name:'read_files',description:'r',inputSchema:{type:'object',properties:{}}}]}));
   let callBytes=0,resultBytes=0;
   agent.on('message',(d)=>{const m=JSON.parse(d);if(m.type==='call'){callBytes+=Buffer.byteLength(d.toString());const out=JSON.stringify({type:'result',id:m.id,result:{content:[{type:'text',text:'contents é✓ '+SECRET}]}});resultBytes+=Buffer.byteLength(out);agent.send(out);}});
   await new Promise(r=>setTimeout(r,200));
@@ -33,7 +33,7 @@ async function run({env,model,observer}){
   const csrf=links.match(/name="csrf" value="([^"]+)"/)[1];
   const mint=await fetch(base+'/auth/links',{method:'POST',headers:{cookie,'content-type':'application/x-www-form-urlencoded'},body:new URLSearchParams({csrf,name:'n',mode:'full',days:'1'})});
   const url=base+'/c/'+(await mint.text()).match(/(brc_link_[A-Za-z0-9_-]{43})/)[1]+'/mcp';
-  const r=await fetch(url,{method:'POST',headers:{'content-type':'application/json',accept:'application/json, text/event-stream',...(model?{'x-brc-model':model}:{})},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'read_file',arguments:{path:SECRET}}})});
+  const r=await fetch(url,{method:'POST',headers:{'content-type':'application/json',accept:'application/json, text/event-stream',...(model?{'x-brc-model':model}:{})},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'read_files',arguments:{path:'.',files:[{path:SECRET}]}}})});
   const text=await r.text();
   agent.terminate();relay.http.closeAllConnections();await relay.close();
   const s=new SqliteStore(dbFile);const rows=s.mcpEstimateDays(user.id,'2000-01-01');

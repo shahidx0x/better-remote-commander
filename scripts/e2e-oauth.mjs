@@ -61,15 +61,16 @@ step('mcp initialize', init.status === 200 && init.body?.result?.serverInfo?.nam
 
 const list = await rpc('tools/list', {}, 2);
 const names = (list.body?.result?.tools ?? []).map((t) => t.name);
-step('mcp tools/list', names.includes('list_devices') && names.includes('read_file') && names.includes('start_process'), `${names.length} tools`);
+const expectedTools = ['list_devices', 'project_context', 'search', 'read_files', 'edit_files', 'git', 'run_command', 'jobs', 'checks', 'worktrees'];
+step('mcp lists the ten public tools', JSON.stringify(names.sort()) === JSON.stringify(expectedTools.sort()), names.join(', '));
 
 const devs = await rpc('tools/call', { name: 'list_devices', arguments: {} }, 3);
 const devJson = JSON.parse(devs.body?.result?.content?.[0]?.text ?? '{}');
 step('mcp list_devices', devJson.devices?.some((d) => d.online), JSON.stringify(devJson.devices?.map((d) => `${d.name}:${d.online ? 'online' : 'offline'}`)));
 
-const call = await rpc('tools/call', { name: 'start_process', arguments: { command: 'echo brc-mcp-ok', timeout_ms: 8000 } }, 4);
+const call = await rpc('tools/call', { name: 'run_command', arguments: { command: 'echo brc-mcp-ok', timeout_ms: 8000 } }, 4);
 const out = call.body?.result?.content?.[0]?.text ?? '';
-step('mcp start_process via device', out.includes('brc-mcp-ok'), `isError=${call.body?.result?.isError} device=${call.body?.result?._meta?.deviceName}`);
+step('mcp run_command via device', out.includes('brc-mcp-ok'), `isError=${call.body?.result?.isError} device=${call.body?.result?._meta?.deviceName}`);
 
 // 8. unauthorized / refresh
 const bad = await fetch(`${base}/mcp`, { method: 'POST', headers: { ...H, authorization: 'Bearer nope' }, body: '{}' });

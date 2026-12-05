@@ -9,7 +9,7 @@ const scratch = mkdtempSync(path.join(realpathSync.native(tmpdir()), 'brc-worker
 process.env.BRC_HOME = path.join(scratch, 'home'); process.env.BRC_LOG_LEVEL = 'silent';
 const { configManager } = await import('../dist/core/config-manager.js');
 await configManager.setValue('allowedDirectories', [scratch]);
-const { callTool, listTools } = await import('../dist/dispatcher.js');
+const { callTool, listTools } = await import('./fixtures/internal-tools.mjs');
 const { workerCoordinator, WorkerCoordinator, WORKER_LIMITS } = await import('../dist/runtime/worker-coordination.js');
 const { sha256 } = await import('../dist/runtime/file-safety.js');
 const ok = r => { assert.notEqual(r.isError, true, JSON.stringify(r)); return r.structuredContent; };

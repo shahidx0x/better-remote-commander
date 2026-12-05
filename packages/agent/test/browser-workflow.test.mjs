@@ -10,7 +10,7 @@ import {fileURLToPath} from 'node:url';
 const root=mkdtempSync(path.join(realpathSync.native(tmpdir()),'brc-browser-wf-'));
 process.env.BRC_HOME=path.join(root,'agent');
 const fixture=path.join(path.dirname(fileURLToPath(import.meta.url)),'fixtures','fake-playwright-mcp.mjs');
-const {callTool}=await import('../dist/dispatcher.js');
+const {callTool}=await import('./fixtures/internal-tools.mjs');
 const {configManager}=await import('../dist/core/config-manager.js');
 const plugins=await import('../dist/plugins/manager.js');
 const host=await import('../dist/plugins/host.js');

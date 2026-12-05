@@ -7,12 +7,12 @@ import WebSocket from 'ws';
 import os from 'node:os';
 import {
   DEFAULTS, BRC_PROTOCOL_VERSION, parseMessage,
-  type AgentMessage, type RelayMessage, type CallMessage, type DeviceInfo, type ToolDefinition,
+  type AgentMessage, type RelayMessage, type CallMessage, type DeviceInfo, type ToolDefinition, type ToolResult,
 } from 'brc-shared';
 import { withCallContext } from '../context.js';
 import { AgentError, failure } from '../runtime/errors.js';
 import { OperationScheduler, cancelOperation } from '../runtime/operations.js';
-import { QUEUE_BYPASS_TOOLS } from '../tools/ops-tools.js';
+
 import { PluginAdmin } from './plugin-admin.js';
 import { boundedAgentFrame } from './result-budget.js';
 
@@ -52,7 +52,7 @@ export class WsClient {
   private callsInFlight = 0;
   private lastUnauthorized = false;
   private unauthorizedCount = 0;
-  /** Bounded admission: deadlines include queue time; agent_status/cancel_operation/stop_search/force_terminate bypass it. */
+  /** Bounded admission: deadlines include queue time; Job cancellation bypasses admission. */
   private readonly scheduler: OperationScheduler;
   private readonly log: NonNullable<WsClientOptions['log']>;
   readonly wsUrl: string;
@@ -190,33 +190,56 @@ export class WsClient {
   }
 
   private async handleCall(msg: CallMessage): Promise<void> {
-    this.log('debug', `call ${msg.id} ${msg.tool}`);
+    const received = performance.now();
+    let started: number | undefined;
+    const relayTimeoutMs = Math.min(Number(msg.timeoutMs) > 0 ? Number(msg.timeoutMs) : DEFAULTS.callTimeoutMs, 600_000);
+    const reply = (result: ToolResult) => {
+      if (process.env.BRC_DEBUG === '1') {
+        const detail = result.structuredContent;
+        const durationMs = result._meta?.durationMs;
+        const label = (value: unknown) => typeof value === 'string' && !/^(?:brc_(?:link|dev|ak)_|sk-)/i.test(value)
+          ? value.replace(/[\x00-\x1f\x7f-\x9f]/g, ' ').slice(0, 72)
+          : undefined;
+        const argumentNames = Object.keys(msg.args ?? {}).filter(key => /^[a-z_][a-z0-9_]{0,39}$/i.test(key));
+        this.log('debug', 'call_metadata ' + JSON.stringify({
+          callId: label(msg.id),
+          tool: label(msg.tool),
+          device: { id: label(this.opts.deviceId), name: label(this.opts.name) },
+          client: { identifier: label(msg.client?.name), version: label(msg.client?.version), modelHint: label(msg.client?.model) },
+          argumentNames: argumentNames.sort().slice(0, 24),
+          relayTimeoutMs,
+          queueMs: started === undefined ? null : Math.max(0, Math.round(started - received)),
+          durationMs: typeof durationMs === 'number' ? durationMs : (started === undefined ? null : Math.max(0, Math.round(performance.now() - started))),
+          exitCode: typeof detail?.exitCode === 'number' ? detail.exitCode : undefined,
+          toolError: result.isError === true,
+          errorCode: label((detail?.error as { code?: unknown } | undefined)?.code),
+        }));
+      }
+      this.send({ type: 'result', id: msg.id, result });
+    };
     if (this.settingsPaused) {
-      this.send({ type: 'result', id: msg.id, result: failure(new AgentError('SETTINGS_OPEN', 'Local connection settings are open on the device; this call was not executed. Retry shortly.', true), msg.id) });
+      reply(failure(new AgentError('SETTINGS_OPEN', 'Local connection settings are open on the device; this call was not executed. Retry shortly.', true), msg.id));
       return;
     }
-    if (this.inflight.has(msg.id)) { this.send({ type: 'result', id: msg.id, result: failure(new AgentError('DUPLICATE_CALL', 'Duplicate call id; not executed again.'), msg.id) }); return; }
+    if (this.inflight.has(msg.id)) { reply(failure(new AgentError('DUPLICATE_CALL', 'Duplicate call id; not executed again.'), msg.id)); return; }
     this.callsInFlight++;
     const controller = new AbortController();
     this.inflight.set(msg.id, controller);
-    const received = performance.now();
-    let started = received;
     try {
       // The relay gives up at timeoutMs; answer slightly earlier with a structured TIMEOUT. Queue time counts.
-      const relayTimeout = Math.min(Number(msg.timeoutMs) > 0 ? Number(msg.timeoutMs) : DEFAULTS.callTimeoutMs, 600_000);
-      const timeout = Math.max(1_000, relayTimeout - DEADLINE_MARGIN_MS);
+      const timeout = Math.max(1_000, relayTimeoutMs - DEADLINE_MARGIN_MS);
       const deadline = Date.now() + timeout;
       const run = (signal: AbortSignal) => {
         started = performance.now();
         return withCallContext({ id: msg.id, client: msg.client ?? null, remote: true, signal, deadline }, () => this.opts.callTool(msg.tool, msg.args ?? {}));
       };
-      let result = QUEUE_BYPASS_TOOLS.has(msg.tool)
+      let result = (msg.tool === 'jobs' && msg.args?.action === 'cancel')
         ? await run(controller.signal)
         : await this.scheduler.run(msg.id, msg.tool, timeout, run);
-      if (result && typeof result === 'object') result = { ...(result as object), _meta: { ...((result as { _meta?: object })._meta), agentQueueMs: Math.max(0, Math.round(started - received)) } };
-      this.send({ type: 'result', id: msg.id, result: result as never });
+      if (result && typeof result === 'object') result = { ...(result as object), _meta: { ...((result as { _meta?: object })._meta), agentQueueMs: Math.max(0, Math.round((started ?? received) - received)) } };
+      reply(result as ToolResult);
     } catch (err) {
-      this.send({ type: 'result', id: msg.id, result: failure(err, msg.id) });
+      reply(failure(err, msg.id));
     } finally { this.inflight.delete(msg.id); this.callsInFlight--; }
   }
 

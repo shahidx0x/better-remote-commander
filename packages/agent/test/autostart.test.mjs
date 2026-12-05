@@ -125,13 +125,13 @@ test('real CLI auto-connects after four seconds; live menu pauses only new calls
     await until(() => p.output.includes('Ready: relay'), p); assert.ok(performance.now() - t0 >= 3800);
     assert.equal(relay.hub.list().length, 1); assert.ok(!p.output.includes('Choose [1]:')); assert.ok(!p.output.includes(token));
     const socket = relay.hub.get('auto-pc').socket;
-    const read = await relay.hub.call('auto-pc', 'read_file', { path: codeFile }); assert.ok(!read.isError);
-    await until(() => /OK\s+read_file/.test(p.output), p);
+    const read = await relay.hub.call('auto-pc', 'read_files', { path: home, files: [{ path: 'sample.txt' }] }); assert.ok(!read.isError);
+    await until(() => /OK\s+read_files/.test(p.output), p);
     p.stdin.write('m\n'); await until(() => p.output.includes('Choose [1]:'), p);
-    const paused = await relay.hub.call('auto-pc', 'write_file', { path: codeFile, content: 'should not write', mode: 'rewrite' });
+    const paused = await relay.hub.call('auto-pc', 'edit_files', { path: home, dryRun: false, changes: [{ path: 'new.txt', expected_sha256: null, content: 'should not write' }] });
     assert.equal(paused.isError, true); assert.equal(paused.structuredContent.error.code, 'SETTINGS_OPEN'); assert.equal(await fs.readFile(codeFile, 'utf8'), 'preserve this file');
     p.stdin.write('0\n'); await until(() => p.output.includes('Back to live logs.'), p); assert.equal(relay.hub.get('auto-pc').socket, socket);
-    assert.ok(!(await relay.hub.call('auto-pc', 'read_file', { path: codeFile })).isError);
+    assert.ok(!(await relay.hub.call('auto-pc', 'read_files', { path: home, files: [{ path: 'sample.txt' }] })).isError);
     // A settings keystroke during real running work must not cancel it or disconnect the client.
     const running = relay.hub.call('auto-pc', 'run_command', { cwd: home, command: 'node -e "setTimeout(()=>console.log(42),700)"', timeout_ms: 5000 });
     await until(() => /START\s+run_command/.test(p.output), p); p.stdin.write('m\n');

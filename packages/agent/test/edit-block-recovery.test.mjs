@@ -13,7 +13,7 @@ process.env.BRC_ERROR_LOG='0';
 await fs.mkdir(root,{recursive:true});
 const {configManager}=await import('../dist/core/config-manager.js');
 await configManager.setValue('allowedDirectories',[root]);
-const {callTool}=await import('../dist/dispatcher.js');
+const {callTool}=await import('./fixtures/internal-tools.mjs');
 const {sha256}=await import('../dist/runtime/file-safety.js');
 const file=name=>path.join(root,name);
 const text=r=>r.content.map(c=>c.text??'').join('\n');
